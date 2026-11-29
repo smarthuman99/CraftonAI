@@ -10489,20 +10489,15 @@ select:focus,
 
 /* Cho file-first FF&E intake */
 .ffe-intake-page {
-  --ffe-cream: #efe7d6;
   --ffe-paper: #fbf6ec;
   --ffe-ink: #232220;
   --ffe-walnut: #4a3525;
   --ffe-stone: #8f8064;
   --ffe-body: #5b5446;
   --ffe-line: rgba(35, 34, 32, 0.15);
-  --ffe-grid: rgba(35, 34, 32, 0.07);
   min-height: calc(100vh - 92px);
   color: var(--ffe-ink);
-  background-color: var(--ffe-cream);
-  background-image:
-    linear-gradient(var(--ffe-grid) 1px, transparent 1px), linear-gradient(90deg, var(--ffe-grid) 1px, transparent 1px);
-  background-size: 46px 46px;
+  background: transparent;
   font-family: "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
@@ -13193,14 +13188,10 @@ select:focus,
   --cho-body: #5b5446;
   --cho-placeholder: #ddd6c6;
   --cho-line: rgba(35, 34, 32, 0.14);
-  --cho-grid: rgba(35, 34, 32, 0.07);
   width: 100%;
   min-height: calc(100vh - 92px);
   color: var(--cho-ink);
-  background-color: var(--cho-cream);
-  background-image:
-    linear-gradient(var(--cho-grid) 1px, transparent 1px), linear-gradient(90deg, var(--cho-grid) 1px, transparent 1px);
-  background-size: 46px 46px;
+  background: transparent;
   font-family: "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
