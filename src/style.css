@@ -10480,14 +10480,10 @@ select:focus,
   --cho-body: #5b5446;
   --cho-placeholder: #ddd6c6;
   --cho-line: rgba(35, 34, 32, 0.14);
-  --cho-grid: rgba(35, 34, 32, 0.07);
   width: 100%;
   min-height: calc(100vh - 92px);
   color: var(--cho-ink);
-  background-color: var(--cho-cream);
-  background-image:
-    linear-gradient(var(--cho-grid) 1px, transparent 1px), linear-gradient(90deg, var(--cho-grid) 1px, transparent 1px);
-  background-size: 46px 46px;
+  background: transparent;
   font-family: "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
