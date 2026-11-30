@@ -1,9 +1,8 @@
-import React, { useId, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { ArrowRight, Check, ChevronDown, ClipboardList, FileText, LockKeyhole, X } from "lucide-react";
+import React, { useId, useRef, useState } from "react";
+import IntakeReportDialog from "./IntakeReportDialog";
+import { ArrowRight, Check, ChevronDown, ClipboardList, FileText } from "lucide-react";
 import { buildIntakeEvidenceView, evidenceItemLabel, evidenceNextStep } from "../intakeEvidenceView.mjs";
 import { intakeReviewText } from "../adminI18n";
-import "./intakeEvidenceReview.css";
 
 export default function IntakeEvidenceReview({
   result,
@@ -17,28 +16,12 @@ export default function IntakeEvidenceReview({
 }) {
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("pending");
-  const dialogRef = useRef(null);
   const triggerRef = useRef(null);
   const recordsRef = useRef(null);
   const notesRef = useRef(null);
   const titleId = useId();
   const view = buildIntakeEvidenceView(result);
-  const hasReview = Boolean(view);
   const label = (zh, en) => (lang === "Cn" ? zh : en);
-
-  useLayoutEffect(() => {
-    if (!open || !hasReview) return;
-    const dialog = dialogRef.current;
-    const trigger = triggerRef.current;
-    const previousOverflow = document.body.style.overflow;
-    dialog.showModal();
-    document.body.style.overflow = "hidden";
-    return () => {
-      dialog.close();
-      document.body.style.overflow = previousOverflow;
-      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
-    };
-  }, [open, hasReview]);
 
   if (!view) return null;
   const { gate, review, routing, rows, pendingRows, projectRisks, findings, failures, questions, needsReview } = view;
@@ -130,7 +113,7 @@ export default function IntakeEvidenceReview({
     source: label("先对照订单原文件", "Check the original file"),
     records: label("先看待核对的单品", "Start with a flagged item"),
     notes: label("先查看项目提醒", "Check the project findings"),
-    clarification: label("先查看客户已回复的内容", "Review the client’s answers"),
+    clarification: label("跟进订单问题", "Follow up on order questions"),
     approval: clientReview
       ? label("核对要向客户询问的内容", "Review what to ask the client")
       : needsReview
@@ -144,7 +127,7 @@ export default function IntakeEvidenceReview({
     source: label("查看订单附件", "View order files"),
     records: label("展开首项记录", "View first item"),
     notes: label("展开项目提醒", "View project findings"),
-    clarification: label("查看客户回复", "View client answers"),
+    clarification: label("打开订单问题", "Open order questions"),
     approval: label("前往订单审核", "Open order review"),
     waiting: label("返回订单", "Back to order"),
     close: label("返回订单", "Back to order")
@@ -164,13 +147,13 @@ export default function IntakeEvidenceReview({
       );
     if (step === "clarification")
       return label(
-        "对照已收到的答复，只跟进仍缺少的资料。",
-        "Check the replies and follow up only on details that are still missing."
+        "在订单问题中查看已发问题、客户答复和复核进度。",
+        "Open the question history to see what was asked, what the client answered and what still needs review."
       );
     if (step === "approval" && clientReview)
       return label(
-        "在审核区确认缺项，再决定是否发送补件请求。",
-        "Check the missing details in the order before deciding whether to request clarification."
+        "到「订单问题」勾选仍需客户补充的资料。",
+        "Open Order questions and select the details the client still needs to provide."
       );
     if (step === "source" || step === "records" || step === "notes") {
       if (readFailure)
@@ -240,223 +223,179 @@ export default function IntakeEvidenceReview({
           {label("查看报告", "View report")} <ArrowRight aria-hidden="true" size={16} />
         </button>
       </section>
-      {open &&
-        createPortal(
-          <dialog
-            ref={dialogRef}
-            className="intake-evidence-drawer"
-            aria-labelledby={titleId}
-            onCancel={(event) => {
-              event.preventDefault();
-              setOpen(false);
-            }}
-            onClick={(event) => {
-              if (event.target !== event.currentTarget) return;
-              const rect = event.currentTarget.getBoundingClientRect();
-              if (
-                event.clientX < rect.left ||
-                event.clientX > rect.right ||
-                event.clientY < rect.top ||
-                event.clientY > rect.bottom
-              )
-                setOpen(false);
-            }}
-          >
-            <header className="intake-evidence-header">
-              <div>
-                <span className="evidence-readonly">
-                  <LockKeyhole size={13} aria-hidden="true" />
-                  {readOnly}
-                </span>
-                <h2 id={titleId}>{label("资料核对", "Document checks")}</h2>
-              </div>
-              <button
-                className="intake-evidence-close"
-                type="button"
-                aria-label={label("关闭资料核对", "Close document checks")}
-                autoFocus
-                onClick={() => setOpen(false)}
-              >
-                <X size={20} aria-hidden="true" />
+      {open && (
+        <IntakeReportDialog
+          title={label("资料核对", "Document checks")}
+          lang={lang}
+          onClose={() => setOpen(false)}
+          triggerRef={triggerRef}
+        >
+          <section className="evidence-next" aria-labelledby={titleId + "-next"}>
+            <p className="evidence-next-caption">
+              {step === "close" || (!needsReview && !hasHeldRows) ? (
+                <Check size={16} aria-hidden="true" />
+              ) : (
+                <ClipboardList size={16} aria-hidden="true" />
+              )}
+              {label("下一步", "Next step")}
+            </p>
+            <h3 id={titleId + "-next"}>{nextTitles[step]}</h3>
+            <p>{guidance()}</p>
+            <div className="evidence-actions">
+              <button type="button" className="evidence-primary" onClick={() => go(step)}>
+                {actions[step]}
+                <ArrowRight size={16} aria-hidden="true" />
               </button>
-            </header>
-            <div className="intake-evidence-content">
-              <section className="evidence-next" aria-labelledby={titleId + "-next"}>
-                <p className="evidence-next-caption">
-                  {step === "close" || (!needsReview && !hasHeldRows) ? (
-                    <Check size={16} aria-hidden="true" />
-                  ) : (
-                    <ClipboardList size={16} aria-hidden="true" />
-                  )}
-                  {label("下一步", "Next step")}
-                </p>
-                <h3 id={titleId + "-next"}>{nextTitles[step]}</h3>
-                <p>{guidance()}</p>
-                <div className="evidence-actions">
-                  <button type="button" className="evidence-primary" onClick={() => go(step)}>
-                    {actions[step]}
-                    <ArrowRight size={16} aria-hidden="true" />
-                  </button>
-                  {["source", "records", "notes"].includes(step) && !approved && (
-                    <button type="button" className="evidence-secondary" onClick={() => go("approval")}>
-                      {label("前往订单审核", "Open order review")}
-                    </button>
-                  )}
-                </div>
-              </section>
-              <p className="evidence-reference-label">{label("核对依据", "Supporting details")}</p>
-              <div className="evidence-groups">
-                <details className="evidence-group" ref={recordsRef}>
-                  <summary>
-                    <span>{label("家具明细", "Furniture items")}</span>
-                    <small>
-                      {pendingRows.length
-                        ? label(`${pendingRows.length} 项待核对`, `${pendingRows.length} to check`)
-                        : recordCount(rows.length)}
-                    </small>
-                    {expandIcon}
-                  </summary>
-                  <div className="evidence-group-body">
-                    {pendingRows.length > 0 && (
-                      <div
-                        className="intake-evidence-filters"
-                        role="group"
-                        aria-label={label("显示范围", "Show records")}
+              {["source", "records", "notes"].includes(step) && !approved && (
+                <button type="button" className="evidence-secondary" onClick={() => go("approval")}>
+                  {label("前往订单审核", "Open order review")}
+                </button>
+              )}
+            </div>
+          </section>
+          <p className="evidence-reference-label">{label("核对依据", "Supporting details")}</p>
+          <div className="evidence-groups">
+            <details className="evidence-group" ref={recordsRef}>
+              <summary>
+                <span>{label("家具明细", "Furniture items")}</span>
+                <small>
+                  {pendingRows.length
+                    ? label(`${pendingRows.length} 项待核对`, `${pendingRows.length} to check`)
+                    : recordCount(rows.length)}
+                </small>
+                {expandIcon}
+              </summary>
+              <div className="evidence-group-body">
+                {pendingRows.length > 0 && (
+                  <div className="intake-evidence-filters" role="group" aria-label={label("显示范围", "Show records")}>
+                    {["pending", "all"].map((value) => (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-pressed={filter === value}
+                        onClick={() => setFilter(value)}
                       >
-                        {["pending", "all"].map((value) => (
-                          <button
-                            key={value}
-                            type="button"
-                            aria-pressed={filter === value}
-                            onClick={() => setFilter(value)}
-                          >
-                            {value === "pending"
-                              ? label("待核对字段", "Flagged fields")
-                              : label("全部字段", "All fields")}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {!visibleRows.length && (
-                      <p>{label("没有单品来源记录。", "No item source records are available.")}</p>
-                    )}
-                    {visibleRows.map((row, index) => (
-                      <details className="intake-evidence-item" key={`${filter}-${row.item_index}-${index}`}>
-                        <summary>
-                          <span>{evidenceItemLabel(row, lang)}</span>
-                          <small>{row.pending ? issueLabel(row) : label("有来源记录", "Source recorded")}</small>
-                        </summary>
-                        <div className="intake-evidence-item-body">
-                          <dl>
-                            {(filter === "pending" ? row.pendingFields : row.fields).map((field, i) => (
-                              <div key={`${field.field}-${i}`}>
-                                <dt>
-                                  <strong>{fields[field.field] || field.field}</strong>
-                                  <span>{statuses[field.status] || field.status}</span>
-                                </dt>
-                                <dd>
-                                  {field.value ?? "—"}
-                                  {field.evidence?.source_page
-                                    ? ` · ${label("来源页/单元", "Source page/unit")} ${field.evidence.source_page}`
-                                    : ""}
-                                  {field.evidence?.locator ? ` · ${field.evidence.locator}` : ""}
-                                  {field.evidence?.quote && <blockquote>{field.evidence.quote}</blockquote>}
-                                </dd>
-                              </div>
-                            ))}
-                          </dl>
-                          {row.risks.length > 0 && (
-                            <ul>
-                              {row.risks.map((risk, i) => (
-                                <li key={i}>{riskText(risk)}</li>
-                              ))}
-                            </ul>
-                          )}
-                          {row.conflicts.length > 0 && (
-                            <ul>
-                              {row.conflicts.map((issue, i) => (
-                                <li key={i}>{originalText(issue)}</li>
-                              ))}
-                            </ul>
-                          )}
-                          {filter === "all" && (
-                            <p className="intake-evidence-source-note">
-                              {label("证据覆盖率", "Evidence coverage")} · {row.coverage_percent ?? "—"}%
-                            </p>
-                          )}
-                        </div>
-                      </details>
+                        {value === "pending" ? label("待核对字段", "Flagged fields") : label("全部字段", "All fields")}
+                      </button>
                     ))}
                   </div>
-                </details>
-                {Boolean(projectNotes) && (
-                  <details className="evidence-group" ref={notesRef}>
+                )}
+                {!visibleRows.length && <p>{label("没有单品来源记录。", "No item source records are available.")}</p>}
+                {visibleRows.map((row, index) => (
+                  <details className="intake-evidence-item" key={`${filter}-${row.item_index}-${index}`}>
                     <summary>
-                      <span>{label("项目提醒", "Project findings")}</span>
-                      {expandIcon}
+                      <span>{evidenceItemLabel(row, lang)}</span>
+                      <small>{row.pending ? issueLabel(row) : label("有来源记录", "Source recorded")}</small>
                     </summary>
-                    <div className="evidence-group-body">
-                      {readFailure && (
-                        <p>{label("部分原文件未能完整复核。", "Some source files could not be fully checked.")}</p>
-                      )}
-                      {(projectRisks.length > 0 || findings.length > 0) && (
+                    <div className="intake-evidence-item-body">
+                      <dl>
+                        {(filter === "pending" ? row.pendingFields : row.fields).map((field, i) => (
+                          <div key={`${field.field}-${i}`}>
+                            <dt>
+                              <strong>{fields[field.field] || field.field}</strong>
+                              <span>{statuses[field.status] || field.status}</span>
+                            </dt>
+                            <dd>
+                              {field.value ?? "—"}
+                              {field.evidence?.source_page
+                                ? ` · ${label("来源页/单元", "Source page/unit")} ${field.evidence.source_page}`
+                                : ""}
+                              {field.evidence?.locator ? ` · ${field.evidence.locator}` : ""}
+                              {field.evidence?.quote && <blockquote>{field.evidence.quote}</blockquote>}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                      {row.risks.length > 0 && (
                         <ul>
-                          {projectRisks.map((risk, i) => (
-                            <li key={`risk-${i}`}>{riskText(risk)}</li>
-                          ))}
-                          {findings.map((issue, i) => (
-                            <li key={`finding-${i}`}>{originalText(issue)}</li>
+                          {row.risks.map((risk, i) => (
+                            <li key={i}>{riskText(risk)}</li>
                           ))}
                         </ul>
                       )}
-                      {questions.length > 0 && (
-                        <details className="evidence-questions">
-                          <summary>
-                            {label("待内部核对的问题", "Questions for internal review")} ({questions.length})
-                          </summary>
-                          <ul>
-                            {questions.map((question, i) => (
-                              <li key={i}>{originalText(question)}</li>
-                            ))}
-                          </ul>
-                        </details>
+                      {row.conflicts.length > 0 && (
+                        <ul>
+                          {row.conflicts.map((issue, i) => (
+                            <li key={i}>{originalText(issue)}</li>
+                          ))}
+                        </ul>
+                      )}
+                      {filter === "all" && (
+                        <p className="intake-evidence-source-note">
+                          {label("证据覆盖率", "Evidence coverage")} · {row.coverage_percent ?? "—"}%
+                        </p>
                       )}
                     </div>
                   </details>
-                )}
-                <details className="evidence-group">
-                  <summary>
-                    <span>{label("核对方式与覆盖率", "Method and coverage")}</span>
-                    {expandIcon}
-                  </summary>
-                  <div className="evidence-group-body">
-                    <p>
-                      {label("证据覆盖率", "Evidence coverage")} · {gate.evidence_coverage_percent ?? "—"}%
-                    </p>
-                    <p>
-                      {review.status === "not_required"
-                        ? label("程序校验通过。", "Automated checks passed.")
-                        : review.status === "completed"
-                          ? label("已执行定向复核。", "Targeted review completed.")
-                          : label("复核未完成。", "Review incomplete.")}{" "}
-                      {label(
-                        "覆盖率表示能追溯到原文件的字段比例，准确性仍需核实。",
-                        "Coverage shows the share of fields traceable to the source. Accuracy requires a separate check."
-                      )}
-                    </p>
-                  </div>
-                </details>
+                ))}
               </div>
-              <p className="evidence-readonly-note">
-                {label(
-                  "报告仅供查阅。补件和审批请在订单审核中办理。",
-                  "For reference only. Manage clarification and approval in the order review."
-                )}
-              </p>
-            </div>
-          </dialog>,
-          document.body
-        )}
+            </details>
+            {Boolean(projectNotes) && (
+              <details className="evidence-group" ref={notesRef}>
+                <summary>
+                  <span>{label("项目提醒", "Project findings")}</span>
+                  {expandIcon}
+                </summary>
+                <div className="evidence-group-body">
+                  {readFailure && (
+                    <p>{label("部分原文件未能完整复核。", "Some source files could not be fully checked.")}</p>
+                  )}
+                  {(projectRisks.length > 0 || findings.length > 0) && (
+                    <ul>
+                      {projectRisks.map((risk, i) => (
+                        <li key={`risk-${i}`}>{riskText(risk)}</li>
+                      ))}
+                      {findings.map((issue, i) => (
+                        <li key={`finding-${i}`}>{originalText(issue)}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {questions.length > 0 && (
+                    <details className="evidence-questions">
+                      <summary>
+                        {label("待内部核对的问题", "Questions for internal review")} ({questions.length})
+                      </summary>
+                      <ul>
+                        {questions.map((question, i) => (
+                          <li key={i}>{originalText(question)}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+                </div>
+              </details>
+            )}
+            <details className="evidence-group">
+              <summary>
+                <span>{label("核对方式与覆盖率", "Method and coverage")}</span>
+                {expandIcon}
+              </summary>
+              <div className="evidence-group-body">
+                <p>
+                  {label("证据覆盖率", "Evidence coverage")} · {gate.evidence_coverage_percent ?? "—"}%
+                </p>
+                <p>
+                  {review.status === "not_required"
+                    ? label("程序校验通过。", "Automated checks passed.")
+                    : review.status === "completed"
+                      ? label("已执行定向复核。", "Targeted review completed.")
+                      : label("复核未完成。", "Review incomplete.")}{" "}
+                  {label(
+                    "覆盖率表示能追溯到原文件的字段比例，准确性仍需核实。",
+                    "Coverage shows the share of fields traceable to the source. Accuracy requires a separate check."
+                  )}
+                </p>
+              </div>
+            </details>
+          </div>
+          <p className="evidence-readonly-note">
+            {label(
+              "报告仅供查阅。需要客户确认的资料，可在「订单问题」中跟进。",
+              "For reference only. Follow up with the client in Order questions."
+            )}
+          </p>
+        </IntakeReportDialog>
+      )}
     </>
   );
 }

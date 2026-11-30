@@ -264,7 +264,8 @@ export function applyClarificationAnalysis({
     answered_question_count: answeredQuestions.filter((item) => item.answer).length,
     resolved_question_count: resolvedIds.size,
     remaining_question_count: remainingQuestions.length,
-    continue_client_clarification: !evidenceBlocked && remainingRequestItems.length > 0,
+    continue_client_clarification:
+      !request.raw.requires_admin_review && !evidenceBlocked && remainingRequestItems.length > 0,
     confidence: boundedNumber(analysis.confidence, 0, 1),
     bom_draft_ready: readyForApproval,
     change_summary: changeSummary,
@@ -285,12 +286,14 @@ export function applyClarificationAnalysis({
   const history = appendHistory(original.clarification_history, {
     request_id: request.id,
     questions: request.items,
-    answers: answeredQuestions.map(({ id, question, answer, scope, item_id }) => ({
+    answers: answeredQuestions.map(({ id, question, answer, scope, item_id, item_index, follow_up_note }) => ({
       id,
       question,
+      ...(follow_up_note ? { follow_up_note } : {}),
       answer,
       scope,
-      item_id
+      item_id,
+      item_index
     })),
     text_translations: translations,
     resolved_question_ids: [...resolvedIds],
@@ -313,9 +316,9 @@ export function applyClarificationAnalysis({
     clarification_request: {
       ...request.raw,
       id: request.id,
-      status: evidenceBlocked ? "internal_review" : remainingRequestItems.length ? "sent" : "analyzed",
-      questions: evidenceBlocked ? [] : remainingRequestItems.map((item) => item.question),
-      items: evidenceBlocked ? [] : remainingRequestItems,
+      status: evidenceBlocked ? "internal_review" : workflow.continue_client_clarification ? "sent" : "analyzed",
+      questions: workflow.continue_client_clarification ? remainingRequestItems.map((item) => item.question) : [],
+      items: workflow.continue_client_clarification ? remainingRequestItems : [],
       answered_at: request.raw.answered_at || analyzedAt,
       analyzed_at: analyzedAt
     },
@@ -363,6 +366,7 @@ export function normalizeClarificationRequest(result = {}, job = {}) {
     ? rawItems.map((item, index) => ({
         id: clean(item.id) || `${clean(raw.id || job.id || "request")}-Q${String(index + 1).padStart(2, "0")}`,
         question: clean(item.question || item.text),
+        ...(item.follow_up_note ? { follow_up_note: clean(item.follow_up_note) } : {}),
         scope: clean(item.scope) || "project",
         item_id: clean(item.item_id),
         item_index:

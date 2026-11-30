@@ -36,12 +36,19 @@ const AdminWorkflowWorkspace = deferredWorkspace(() => import("./components/Admi
 const ClientOrderDashboard = deferredWorkspace(() => import("./components/ClientOrderDashboard"));
 const ClientChangeReview = deferredWorkspace(() => import("./components/ClientChangeReview.jsx"));
 import { activeProjectJob, buildEditPlan, requiresProjectReview } from "../shared/clientProjectEditing.mjs";
+import {
+  buildOrderQuestions,
+  isClientFacingClarification,
+  prepareQuestionRequest,
+  reviewOrderAnswer
+} from "./intakeReplyReview.mjs";
+import IntakeReplyReview, { stageCopy } from "./components/IntakeReplyReview";
 const IntakeEvidenceReview = deferredWorkspace(() => import("./components/IntakeEvidenceReview"));
 const ClientFfeIntake = deferredWorkspace(() => import("./components/ClientFfeIntake"));
 import CraftonHomepage from "./components/CraftonHomepage";
 import SiteNavigation from "./components/SiteNavigation";
 const SupplierProductionPortal = deferredWorkspace(() => import("./components/SupplierProductionPortal"));
-import { AdminLocalized, adminText, createAdminPortal, intakeReviewText } from "./adminI18n";
+import { AdminLocalized, adminText, createAdminPortal } from "./adminI18n";
 import { deriveProjectLifecycle, mergeProjectJobSources } from "./projectLifecycle.js";
 import { normalizeProjectItemsForLoading } from "./loadingAiProjectItems.js";
 import { callWorkflowAi } from "./components/workflowAiClient.js";
@@ -405,11 +412,6 @@ const normalizeClarificationQuestions = (...sources) => {
 const isPendingIntakeValue = (value) =>
   /^(?:|to confirm|pending|unknown|n\/?a|待确认|待確認|未确认|未確認)$/i.test(String(value || "").trim());
 
-const isClientFacingClarification = (question) =>
-  !/(?:confirm as formal drawing|system[- ]generated drawing|manual image review|cho (?:must|needs to) review|internal review)/i.test(
-    String(question || "")
-  );
-
 const buildClientClarificationQuestions = ({ draft = {}, order = {}, hasUploadedEvidence = false } = {}) => {
   const items = Array.isArray(draft.items) ? draft.items : [];
   const derived = [
@@ -589,10 +591,11 @@ const normalizeReviewJob = (job = {}) => {
   if (reviewStatus === "revision_requested" && questions.length === 0) {
     questions.push(buildSpecificClarificationFallback({ job, project, result, items }));
   }
-  const requestedQuestions = normalizeClarificationQuestions(
-    clarificationRequest.items,
-    clarificationRequest.questions
-  );
+  const requestedQuestions = clarificationRequest.items?.length
+    ? clarificationRequest.items.map((item) =>
+        [item.question || item.text || item, item.follow_up_note].filter(Boolean).join(" · ")
+      )
+    : normalizeClarificationQuestions(clarificationRequest.items, clarificationRequest.questions);
   const activeQuestions =
     reviewStatus === "revision_requested" ? (requestedQuestions.length ? requestedQuestions : questions) : [];
   const rfqDraft = safeJsonObject(job.rfq_draft_json, null);
@@ -799,9 +802,8 @@ const mergeNormalizedProjectJobs = (jobs = [], preferredJobId = "", projectKey =
 
   const items = Array.from(itemMap.values());
   const totalQuantity = items.reduce((total, item) => total + Number(item.qty || 0), 0);
-  const clarificationWorkflows = normalizedJobs
-    .map((job) => job.clarificationWorkflow)
-    .filter((workflow) => workflow && Object.keys(workflow).length > 0);
+  const hasWorkflow = (job) => Object.keys(job.clarificationWorkflow || {}).length > 0;
+  const reviewedJob = hasWorkflow(base) ? base : normalizedJobs.find(hasWorkflow);
   const reviewStatuses = normalizedJobs.map((job) => job.reviewStatus);
   const reviewStatus = reviewStatuses.includes("revision_requested")
     ? "revision_requested"
@@ -827,11 +829,8 @@ const mergeNormalizedProjectJobs = (jobs = [], preferredJobId = "", projectKey =
     quantityText: `${totalQuantity} pcs / ${items.length} designs`,
     reviewStatus,
     questions: Array.from(new Set(normalizedJobs.flatMap((job) => job.questions || []))),
-    clarificationWorkflow:
-      (base.clarificationWorkflow && Object.keys(base.clarificationWorkflow).length
-        ? base.clarificationWorkflow
-        : clarificationWorkflows[0]) || {},
-    clarificationHistory: normalizedJobs.flatMap((job) => job.clarificationHistory || []).slice(-20),
+    clarificationWorkflow: reviewedJob?.clarificationWorkflow || {},
+    clarificationHistory: reviewedJob?.clarificationHistory || [],
     desiredDeliveryDate: normalizedJobs.find((job) => job.desiredDeliveryDate)?.desiredDeliveryDate || "",
     deliveryWindow: normalizedJobs.find((job) => job.deliveryWindow)?.deliveryWindow || "",
     targetBudget: normalizedJobs.find((job) => job.targetBudget)?.targetBudget || "",
@@ -1254,6 +1253,9 @@ function App() {
   const [intakeItemFilter, setIntakeItemFilter] = useState("all");
   const [intakeDetailKey, setIntakeDetailKey] = useState("");
   const [intakeDisclosure, setIntakeDisclosure] = useState("");
+  const [replyReviewJobId, setReplyReviewJobId] = useState(null);
+  const replyReviewTriggerRef = useRef(null);
+  const [questionItem, setQuestionItem] = useState("");
   const [adminIntakePreview, setAdminIntakePreview] = useState({
     jobId: "",
     url: "",
@@ -6077,6 +6079,18 @@ function App() {
     }
     if (
       projectJobs.some((projectJob) =>
+        ["review", "processing", "waiting"].includes(buildOrderQuestions(projectJob).stage)
+      )
+    ) {
+      setPrequoteNotice(
+        lang === "Cn"
+          ? "请先在「订单问题」中完成客户回复复核，再批准订单。"
+          : "Complete the client reply review in Order questions before approving the order."
+      );
+      return;
+    }
+    if (
+      projectJobs.some((projectJob) =>
         projectJob.result_json?.spreadsheet_row_review?.held.some((entry) => !entry.decision)
       )
     ) {
@@ -8044,11 +8058,19 @@ function App() {
       job.result_json?.spreadsheet_row_review?.held?.some((entry) => !entry.decision)
     );
     const heldReviewTarget = heldReviewJobs.find((job) => job.id === selectedJob?.id) || heldReviewJobs[0];
-    const openEvidenceDestination = (section) => {
+    const hasSourceFile = Boolean(
+      downloadClient && uploadedAssets.some(({ file }) => file?.storage_bucket && file.storage_path)
+    );
+    const openReviewDestination = (section, sourceJobId = heldReviewTarget?.id) => {
+      if (section === "clarification") {
+        openReplyReview();
+        return;
+      }
+      setReplyReviewJobId(null);
       if (section !== "rows") setIntakeDisclosure(section);
       window.requestAnimationFrame(() => {
         const target = document.getElementById(
-          section === "rows" ? `intake-row-review-${heldReviewTarget?.id}` : `intake-review-${section}`
+          section === "rows" ? `intake-row-review-${sourceJobId}` : `intake-review-${section}`
         );
         if (!target) return;
         if (section === "rows") target.parentElement.open = true;
@@ -8056,6 +8078,17 @@ function App() {
         target.scrollIntoView({ block: "center" });
       });
     };
+    function openReplyReview(event, itemRecord) {
+      const source = itemRecord
+        ? questionSources.find((s) => itemRecord.item.sourceJobIds?.includes(s.job.id)) || mainQuestionSource
+        : mainQuestionSource;
+      if (!source) return;
+      replyReviewTriggerRef.current =
+        (!itemRecord && event?.currentTarget) || document.getElementById("intake-review-trigger");
+      setQuestionItem(itemRecord?.item?.id || "");
+      setIntakeDetailKey("");
+      setReplyReviewJobId(source.job.id);
+    }
 
     const bomRows = bomItems.map((item) => [
       item.typeEn || item.typeCn || item.item_type_en || item.item_type_cn || "-",
@@ -8115,8 +8148,18 @@ function App() {
             : "Furniture dimensions are missing.",
           hasUploadedEvidence ? null : "Furniture drawing, photo, or source file is missing."
         ].filter(Boolean);
+    const confirmedProjectQuestions = new Set(
+      projectJobs.flatMap((job) =>
+        (job.result_json?.clarification_answer_reviews || [])
+          .filter((review) => review.decision === "confirmed" && !review.item_id && review.scope !== "item")
+          .map((review) => review.question)
+      )
+    );
     const missingQuestions = Array.from(
-      new Set([...(isSetFurnitureIntake ? [] : draft?.questions || []), ...derivedMissingQuestions])
+      new Set([
+        ...(isSetFurnitureIntake ? [] : draft?.questions || []),
+        ...derivedMissingQuestions.filter((q) => !confirmedProjectQuestions.has(q))
+      ])
     ).filter(isClientFacingClarification);
     const hasMissingInfo = missingQuestions.length > 0;
     const isIntakeApproved = ["approved", "rfq_ready"].includes(draft?.reviewStatus);
@@ -8355,10 +8398,12 @@ function App() {
     ]
       .filter(Boolean)
       .join(" and ");
-    const handleApprovalAttempt = () => {
-      if (hasMissingInfo) {
-        setPrequoteNotice(`Approval is not ready. Required before approval: ${approvalBlockerCopy}.`);
-        setIntakeDisclosure(hasClarificationAnalysis ? "clarification" : "approval");
+    const handleApprovalAttempt = (event) => {
+      if (hasMissingInfo || hasQuestionTask) {
+        setPrequoteNotice(
+          lang === "Cn" ? "请先完成订单问题，再继续审批。" : "Complete the order questions before approving."
+        );
+        openReplyReview(event);
         return;
       }
       if (!bomRows.length) {
@@ -8371,15 +8416,11 @@ function App() {
     const totalPieces = bomItems.reduce((total, item) => total + parseIntakeQuantity(item), 0);
     const completenessDone = completenessItems.filter((item) => item.state === "done").length;
     const selectedIntakeItem = enrichedIntakeItems.find((record) => record.key === intakeDetailKey) || null;
-    const isProjectDetailOpen = intakeDetailKey === "project";
     const currentProjectName =
       draft?.projectName || (!dbConnected ? order.orderId : "") || (lang === "Cn" ? "当前客户项目" : "Client project");
     const currentClientName = draft?.clientName || order.clientName || "Client pending";
     const currentDestination = draft?.destination || order.projectLocation || "Destination pending";
     const currentOrderCount = draft?.orderCount || projectJobs.length || 1;
-    const clarificationWorkflow = draft?.clarificationWorkflow || {};
-    const latestClarificationHistory = (draft?.clarificationHistory || []).slice(-1)[0] || {};
-    const reviewText = (text) => intakeReviewText(text, lang, clarificationWorkflow.text_translations);
     const displayItemField = (cn, en, fallback) => {
       const values = lang === "Cn" ? [cn, en] : [en, cn];
       return (
@@ -8400,14 +8441,102 @@ function App() {
       );
     const itemDisplayMaterial = (item) =>
       displayItemField(item.materialCn || item.material_cn, item.materialEn || item.material_en, "Material to confirm");
-    const hasClarificationAnalysis = [
-      "analyzing",
-      "ready_for_approval",
-      "clarification_required",
-      "failed",
-      "manual_review_required"
-    ].includes(clarificationWorkflow.status);
+    const questionSources = projectJobs.map((job) => {
+      const orderDraft = normalizeReviewJob(job);
+      const candidates = (projectJobs.length === 1 ? missingQuestions : orderDraft.questions).map((question) => ({
+        question,
+        required: true
+      }));
+      for (const record of enrichedIntakeItems) {
+        if (projectJobs.length > 1 && !record.item.sourceJobIds?.includes(job.id)) continue;
+        const index = orderDraft.items.findIndex((item) => item.id === record.item.id);
+        if (index < 0) continue;
+        for (const { question, questionIndex } of record.questions) {
+          if (
+            projectJobs.length > 1 &&
+            !orderDraft.questions.includes(question) &&
+            !String(questionIndex).startsWith("derived-")
+          )
+            continue;
+          candidates.push({
+            question,
+            scope: "item",
+            item_id: record.item.id,
+            item_index: index,
+            required: !String(questionIndex).startsWith("derived-")
+          });
+        }
+      }
+      return { job, file: getIntakeFileFromJob(job), candidates, view: buildOrderQuestions(job, candidates) };
+    });
+    const mainQuestionSource =
+      questionSources.find((s) => s.view.stage === "review") ||
+      questionSources.find((s) => s.view.stage === "ask") ||
+      questionSources.find((s) => s.view.stage !== "done") ||
+      questionSources[0];
+    const activeQuestionSource = questionSources.find((s) => s.job.id === replyReviewJobId);
+    const hasQuestionTask = questionSources.some((s) =>
+      ["ask", "review", "waiting", "processing"].includes(s.view.stage)
+    );
     const intakeProgressIndex = liveRfqPackage ? 4 : isIntakeApproved ? 3 : intakeBomDraftGenerated ? 2 : 1;
+    const saveQuestionAction = async (job, action) => {
+      const source = questionSources.find((s) => s.job.id === job.id);
+      if (!source) throw new Error("stale");
+      const makeUpdate = (raw) =>
+        action.type === "send"
+          ? prepareQuestionRequest(
+              raw,
+              source.candidates,
+              action.rows,
+              buildClarificationRequest({ questions: action.rows.map((r) => r.question) })
+            )
+          : reviewOrderAnswer(
+              raw,
+              action.row,
+              action.type,
+              user?.id || user?.name || "Cho",
+              new Date().toISOString(),
+              source.candidates
+            );
+      if (!dbConnected) {
+        const patch = makeUpdate(job);
+        setIntakeReviewJobs((prev) =>
+          (prev.length ? prev : jobs).map((row) => (row.id === job.id ? { ...row, ...patch } : row))
+        );
+        updateLocalReviewJob(job.id, patch);
+        return;
+      }
+      const { client } = await getPortalSupabaseContext({ requireAuth: true });
+      // Write against the source row, never the merged project or the signed preview projection.
+      const current = await client
+        .from("intake_jobs")
+        .select("id,updated_at,review_status,client_answers,result_json")
+        .eq("id", job.id)
+        .single();
+      if (current.error) throw current.error;
+      if (current.data.updated_at !== job.updated_at) {
+        await loadPrequoteWorkspace({ background: true });
+        throw new Error("stale");
+      }
+      const patch = makeUpdate(current.data);
+      const saved = await client
+        .from("intake_jobs")
+        .update(patch)
+        .eq("id", job.id)
+        .eq("updated_at", current.data.updated_at)
+        .select("updated_at")
+        .maybeSingle();
+      if (saved.error) throw saved.error;
+      if (!saved.data) {
+        await loadPrequoteWorkspace({ background: true });
+        throw new Error("stale");
+      }
+      updateLocalReviewJob(job.id, {
+        ...patch,
+        updated_at: saved.data.updated_at,
+        result_json: { ...patch.result_json, items: job.result_json?.items || patch.result_json.items }
+      });
+    };
     const intakeStages = [
       { code: "S01", label: "Order brief", detail: "Source received" },
       {
@@ -8435,12 +8564,8 @@ function App() {
           onClick: () => setActiveAdminFlow("sourcing"),
           disabled: false
         }
-      : hasMissingInfo
-        ? {
-            label: clarificationRequestSaving ? "Sending request..." : "Request clarification",
-            onClick: handleAskClientForRevision,
-            disabled: clarificationRequestSaving
-          }
+      : hasQuestionTask
+        ? null
         : !bomRows.length
           ? { label: "Waiting for parsed items", onClick: () => {}, disabled: true }
           : isIntakeApproved
@@ -8509,15 +8634,17 @@ function App() {
                   ? `${totalActionCount} action${totalActionCount === 1 ? "" : "s"} needed`
                   : "Ready for next step"}
               </span>
-              <button
-                type="button"
-                className="intake-next-primary"
-                onClick={primaryWorkflowAction.onClick}
-                disabled={primaryWorkflowAction.disabled}
-              >
-                {primaryWorkflowAction.label}
-                <i className="fa-solid fa-arrow-right" aria-hidden="true"></i>
-              </button>
+              {primaryWorkflowAction && (
+                <button
+                  type="button"
+                  className="intake-next-primary"
+                  onClick={primaryWorkflowAction.onClick}
+                  disabled={primaryWorkflowAction.disabled}
+                >
+                  {primaryWorkflowAction.label}
+                  <i className="fa-solid fa-arrow-right" aria-hidden="true"></i>
+                </button>
+              )}
             </div>
             <div className="intake-next-metrics" aria-label="Project summary">
               <div>
@@ -8572,81 +8699,61 @@ function App() {
             key={selectedJob?.id}
             result={safeJsonObject(selectedJob?.result_json, {})}
             lang={lang}
-            hasSourceFile={Boolean(
-              downloadClient && uploadedAssets.some(({ file }) => file?.storage_bucket && file.storage_path)
-            )}
+            hasSourceFile={hasSourceFile}
             hasHeldRows={Boolean(heldReviewTarget)}
-            hasReplyReview={
-              hasClarificationAnalysis &&
-              (Number(clarificationWorkflow.answered_question_count) > 0 ||
-                Boolean(latestClarificationHistory.answers?.some((entry) => String(entry?.answer ?? "").trim())))
-            }
-            awaitingClient={clarificationWorkflow.status === "awaiting_client"}
+            hasReplyReview={Boolean(mainQuestionSource)}
+            awaitingClient={mainQuestionSource?.view.stage === "waiting"}
             approved={isIntakeApproved}
-            onNavigate={openEvidenceDestination}
+            onNavigate={openReviewDestination}
           />
           {heldReviewJobs.map((job) => (
             <SpreadsheetRowReview key={job.id} job={job} command={handleClientProjectCommand} lang={lang} />
           ))}
 
-          {hasClarificationAnalysis && (
+          {mainQuestionSource && (
             <section
-              className={`intake-next-project-action ai-${clarificationWorkflow.status}`}
-              aria-label="Client answer re-analysis status"
+              className="intake-next-project-action order-question-card"
+              aria-label={lang === "Cn" ? "订单问题" : "Order questions"}
             >
               <div>
-                <span className="intake-next-action-icon" aria-hidden="true">
-                  Review
-                </span>
+                <i className="fa-regular fa-comments" aria-hidden="true" />
                 <div>
-                  <strong>
-                    {clarificationWorkflow.status === "ready_for_approval"
-                      ? "Update ready for Cho approval"
-                      : clarificationWorkflow.status === "analyzing"
-                        ? "We are re-analysing the client answers"
-                        : clarificationWorkflow.status === "clarification_required"
-                          ? "Update needs Cho review"
-                          : "Client answers need manual review"}
-                  </strong>
-                  <p>
-                    {reviewText(
-                      (lang === "Cn" && (clarificationWorkflow.summary_cn || clarificationWorkflow.summaryCn)) ||
-                        clarificationWorkflow.summary_en ||
-                        clarificationWorkflow.summaryEn ||
-                        clarificationWorkflow.summary_cn ||
-                        clarificationWorkflow.summaryCn ||
-                        "Client answers and the latest project draft are available for review."
-                    )}
-                  </p>
+                  <strong>{lang === "Cn" ? "订单问题" : "Order questions"}</strong>
+                  <p>{stageCopy[mainQuestionSource.view.stage][lang === "Cn" ? 0 : 1]}</p>
                 </div>
               </div>
-              <button type="button" onClick={() => setIntakeDisclosure("clarification")}>
-                Review update
-                <span>{Number(clarificationWorkflow.remaining_question_count || 0)}</span>
+              <button id="intake-review-trigger" type="button" aria-haspopup="dialog" onClick={openReplyReview}>
+                {mainQuestionSource.view.stage === "waiting" ||
+                mainQuestionSource.view.stage === "processing" ||
+                mainQuestionSource.view.approved
+                  ? lang === "Cn"
+                    ? "查看进度"
+                    : "View progress"
+                  : lang === "Cn"
+                    ? "处理问题"
+                    : "Open questions"}{" "}
+                <i className="fa-solid fa-arrow-right" aria-hidden="true" />
               </button>
             </section>
           )}
-
-          {projectQuestions.length > 0 && (
-            <section className="intake-next-project-action" aria-label="Project-level actions">
-              <div>
-                <span className="intake-next-action-icon" aria-hidden="true">
-                  !
-                </span>
-                <div>
-                  <strong>Project information needs attention</strong>
-                  <p>
-                    {lang === "Cn"
-                      ? `有 ${projectQuestions.length} 个待确认问题涉及整份订单。`
-                      : `${projectQuestions.length} question${projectQuestions.length === 1 ? " affects" : "s affect"} the whole order rather than one line item.`}
-                  </p>
-                </div>
-              </div>
-              <button type="button" onClick={() => setIntakeDetailKey("project")}>
-                Review project action
-                <span>{projectQuestions.length}</span>
-              </button>
-            </section>
+          {activeQuestionSource && (
+            <IntakeReplyReview
+              key={activeQuestionSource.job.id}
+              sources={questionSources}
+              source={activeQuestionSource}
+              onSource={(id) => {
+                setQuestionItem("");
+                setReplyReviewJobId(id);
+              }}
+              initialItem={questionItem}
+              lang={lang}
+              triggerRef={replyReviewTriggerRef}
+              onClose={() => setReplyReviewJobId(null)}
+              onNavigate={(section) => openReviewDestination(section, activeQuestionSource.job.id)}
+              onSave={saveQuestionAction}
+              downloadClient={downloadClient}
+              hasHeldRows={heldReviewJobs.some((job) => job.id === activeQuestionSource.job.id)}
+            />
           )}
 
           <section className="intake-next-items-card" aria-labelledby="intake-next-items-title">
@@ -8868,79 +8975,6 @@ function App() {
               </div>
             )}
 
-            {hasClarificationAnalysis && (
-              <>
-                <button
-                  type="button"
-                  id="intake-review-clarification"
-                  className={intakeDisclosure === "clarification" ? "active" : ""}
-                  onClick={() => setIntakeDisclosure((current) => (current === "clarification" ? "" : "clarification"))}
-                  aria-expanded={intakeDisclosure === "clarification"}
-                >
-                  <span>
-                    <strong>Client answers & re-analysis</strong>
-                    <small>
-                      {clarificationWorkflow.status === "ready_for_approval"
-                        ? "Ready for Cho approval"
-                        : `${Number(clarificationWorkflow.remaining_question_count || 0)} clarification(s) remain`}
-                    </small>
-                  </span>
-                  <i className="fa-solid fa-chevron-down" aria-hidden="true"></i>
-                </button>
-                {intakeDisclosure === "clarification" && (
-                  <div className="intake-next-disclosure-panel intake-next-source-panel">
-                    <div className="intake-next-source-summary">
-                      <div>
-                        <span>Status</span>
-                        <strong>{String(clarificationWorkflow.status || "pending").replaceAll("_", " ")}</strong>
-                      </div>
-                      <div>
-                        <span>Answered</span>
-                        <strong>{Number(clarificationWorkflow.answered_question_count || 0)}</strong>
-                      </div>
-                      <div>
-                        <span>Resolved</span>
-                        <strong>{Number(clarificationWorkflow.resolved_question_count || 0)}</strong>
-                      </div>
-                      <div>
-                        <span>Remaining</span>
-                        <strong>{Number(clarificationWorkflow.remaining_question_count || 0)}</strong>
-                      </div>
-                    </div>
-                    {(latestClarificationHistory.answers || []).length > 0 && (
-                      <div className="intake-next-document-list">
-                        {latestClarificationHistory.answers.map((entry, index) => (
-                          <div key={entry.id || `${entry.question}-${index}`}>
-                            <span>{entry.answer ? "ANSWERED" : "NO ANSWER"}</span>
-                            <strong>
-                              {intakeReviewText(
-                                entry.question,
-                                lang,
-                                latestClarificationHistory.text_translations || clarificationWorkflow.text_translations
-                              )}
-                            </strong>
-                            <small translate={entry.answer ? "no" : undefined}>
-                              {entry.answer || "No client answer was submitted."}
-                            </small>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {(clarificationWorkflow.change_summary || []).length > 0 && (
-                      <div className="intake-next-sheet-questions">
-                        <span className="intake-next-kicker">Draft updates</span>
-                        <ol className="intake-next-question-list">
-                          {clarificationWorkflow.change_summary.map((change, index) => (
-                            <li key={`${change}-${index}`}>{reviewText(change)}</li>
-                          ))}
-                        </ol>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
-            )}
-
             <button
               type="button"
               id="intake-review-approval"
@@ -8969,33 +9003,34 @@ function App() {
                   />
                 </label>
                 <div>
-                  {approvalBlockerCount > 0 && (
+                  {(approvalBlockerCount > 0 || hasQuestionTask) && !isIntakeApproved && (
                     <small className="intake-next-approval-guidance" role="status">
-                      {`Required before approval: ${approvalBlockerCopy}.`}
+                      {hasQuestionTask || hasMissingInfo
+                        ? lang === "Cn"
+                          ? "请先完成订单问题，再继续审批。"
+                          : "Complete the order questions before approving."
+                        : `Required before approval: ${approvalBlockerCopy}.`}
                     </small>
                   )}
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={handleAskClientForRevision}
-                    disabled={!hasMissingInfo || clarificationRequestSaving}
-                  >
-                    {clarificationRequestSaving ? "Sending request..." : "Request clarification"}
-                  </button>
+
                   <button
                     type="button"
                     className={`btn-premium ${approvalBlockerCount > 0 ? "intake-next-approval-blocked" : ""}`}
                     onClick={handleApprovalAttempt}
                     disabled={intakeApprovalSaving || (isIntakeApproved && Boolean(draft?.projectId))}
-                    title={approvalBlockerCount > 0 ? `Complete ${approvalBlockerCopy} first.` : ""}
+                    title={!hasQuestionTask && approvalBlockerCount > 0 ? `Complete ${approvalBlockerCopy} first.` : ""}
                   >
                     {intakeApprovalSaving
                       ? "Saving approval..."
                       : isIntakeApproved
                         ? "Approved"
-                        : approvalBlockerCount > 0
-                          ? `Review ${approvalBlockerCount} action${approvalBlockerCount === 1 ? "" : "s"}`
-                          : "Approve checked package"}
+                        : hasQuestionTask || hasMissingInfo
+                          ? lang === "Cn"
+                            ? "打开订单问题"
+                            : "Open order questions"
+                          : approvalBlockerCount > 0
+                            ? `Review ${approvalBlockerCount} action${approvalBlockerCount === 1 ? "" : "s"}`
+                            : "Approve checked package"}
                   </button>
                 </div>
               </div>
@@ -9008,7 +9043,7 @@ function App() {
             </div>
           )}
 
-          {(isProjectDetailOpen || selectedIntakeItem) &&
+          {selectedIntakeItem &&
             createAdminPortal(
               <div
                 className="intake-next-sheet-backdrop"
@@ -9025,13 +9060,9 @@ function App() {
                 >
                   <header>
                     <div>
-                      <span className="intake-next-kicker">
-                        {isProjectDetailOpen ? "Project action" : "Line item detail"}
-                      </span>
+                      <span className="intake-next-kicker">Line item detail</span>
                       <h2 id="intake-next-sheet-title">
-                        {isProjectDetailOpen
-                          ? currentProjectName
-                          : itemDisplayName(selectedIntakeItem.item, selectedIntakeItem.index)}
+                        {itemDisplayName(selectedIntakeItem.item, selectedIntakeItem.index)}
                       </h2>
                     </div>
                     <button type="button" onClick={() => setIntakeDetailKey("")} aria-label="Close detail panel">
@@ -9039,38 +9070,7 @@ function App() {
                     </button>
                   </header>
 
-                  {isProjectDetailOpen ? (
-                    <div className="intake-next-sheet-body">
-                      <div className="intake-next-sheet-summary">
-                        <span>
-                          {`${projectQuestions.length} open project question${projectQuestions.length === 1 ? "" : "s"}`}
-                        </span>
-                        <p>
-                          These decisions affect the order as a whole, so they stay at project level instead of being
-                          repeated on every item.
-                        </p>
-                      </div>
-                      <ol className="intake-next-question-list">
-                        {projectQuestions.map(({ question, questionIndex }) => (
-                          <li key={`${question}-${questionIndex}`}>{reviewText(question)}</li>
-                        ))}
-                      </ol>
-                      <button
-                        type="button"
-                        className="intake-next-primary"
-                        onClick={() =>
-                          handleAskClientForRevision({
-                            questions: projectQuestions.map((entry) => entry.question),
-                            scope: "project"
-                          })
-                        }
-                        disabled={clarificationRequestSaving}
-                      >
-                        {clarificationRequestSaving ? "Sending request..." : "Send clarification request"}
-                        <i className="fa-solid fa-arrow-right" aria-hidden="true"></i>
-                      </button>
-                    </div>
-                  ) : selectedIntakeItem ? (
+                  {selectedIntakeItem && (
                     <div className="intake-next-sheet-body">
                       <div className="intake-next-sheet-item-preview">
                         {selectedIntakeItem.drawingUrl ? (
@@ -9129,33 +9129,13 @@ function App() {
                       </div>
 
                       {selectedIntakeItem.questions.length > 0 && (
-                        <section className="intake-next-sheet-questions">
-                          <span className="intake-next-kicker">Need action</span>
-                          <h3>Clarifications for this item</h3>
-                          <ol className="intake-next-question-list">
-                            {selectedIntakeItem.questions.map(({ question, questionIndex }) => (
-                              <li key={`${question}-${questionIndex}`}>{reviewText(question)}</li>
-                            ))}
-                          </ol>
-                          <button
-                            type="button"
-                            className="intake-next-primary"
-                            onClick={() =>
-                              handleAskClientForRevision({
-                                questions: selectedIntakeItem.questions.map((entry) => entry.question),
-                                scope: "item",
-                                item: {
-                                  id: selectedIntakeItem.item.id,
-                                  index: selectedIntakeItem.index
-                                }
-                              })
-                            }
-                            disabled={clarificationRequestSaving}
-                          >
-                            {clarificationRequestSaving ? "Sending request..." : "Request item clarification"}
-                            <i className="fa-solid fa-arrow-right" aria-hidden="true"></i>
-                          </button>
-                        </section>
+                        <button
+                          type="button"
+                          className="intake-next-primary"
+                          onClick={(event) => openReplyReview(event, selectedIntakeItem)}
+                        >
+                          {lang === "Cn" ? "在订单问题中查看" : "View in order questions"}
+                        </button>
                       )}
 
                       <section className="intake-next-sheet-drawing-status">
@@ -9179,7 +9159,7 @@ function App() {
                         )}
                       </section>
                     </div>
-                  ) : null}
+                  )}
                 </aside>
               </div>,
               document.body,

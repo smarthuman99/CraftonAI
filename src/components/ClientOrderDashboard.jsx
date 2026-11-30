@@ -940,14 +940,24 @@ function ClientProjectDetail({
     project.jobs.filter(isActionNeeded).forEach((job) => {
       const jobItems = projectItems.filter(({ job: itemJob }) => String(itemJob.id) === String(job.id));
       getActionQuestions(job, lang).forEach((question, questionIndex) => {
+        const requestItem = job.clarificationRequest?.items?.[questionIndex];
+        const scopedItem =
+          requestItem?.scope === "item" &&
+          jobItems.find(({ item }, index) =>
+            requestItem.item_id ? item.id === requestItem.item_id : index === requestItem.item_index
+          );
         const scoredMatches = jobItems
           .map((candidate) => ({ candidate, score: getQuestionItemMatchScore(question, candidate.item) }))
           .filter(({ score }) => score > 0)
           .sort((left, right) => right.score - left.score);
-        const matches =
-          scoredMatches.length > 0 && (scoredMatches.length === 1 || scoredMatches[0].score > scoredMatches[1].score)
-            ? [scoredMatches[0].candidate]
-            : [];
+        const matches = scopedItem
+          ? [scopedItem]
+          : requestItem?.scope === "project"
+            ? []
+            : scoredMatches.length > 0 &&
+                (scoredMatches.length === 1 || scoredMatches[0].score > scoredMatches[1].score)
+              ? [scoredMatches[0].candidate]
+              : [];
         const entry = { job, question, questionIndex };
 
         if (matches.length === 1) {

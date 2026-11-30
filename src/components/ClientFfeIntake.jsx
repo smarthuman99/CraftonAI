@@ -32,6 +32,11 @@ const normalizedQuestionText = (value) =>
 
 const getQuestionItem = (question, job) => {
   const items = job.items || [];
+  if (question.scope === "project" && !question.item_id) return undefined;
+  if (question.item_id) {
+    const idMatch = items.find((item) => String(item.id) === String(question.item_id));
+    if (idMatch) return idMatch;
+  }
   if (
     question.item_index !== null &&
     question.item_index !== "" &&
@@ -39,10 +44,6 @@ const getQuestionItem = (question, job) => {
     items[Number(question.item_index)]
   ) {
     return items[Number(question.item_index)];
-  }
-  if (question.item_id) {
-    const idMatch = items.find((item) => String(item.id) === String(question.item_id));
-    if (idMatch) return idMatch;
   }
   const text = normalizedQuestionText(question.question);
   return items.find((item) =>
@@ -55,6 +56,7 @@ const getQuestionItem = (question, job) => {
 
 const getClientCompletionQuestions = (job) => {
   const clarificationRequest = job?.clarificationRequest;
+  if (clarificationRequest?.requires_admin_review && job.reviewStatus !== "revision_requested") return [];
   const requestedItems = Array.isArray(clarificationRequest?.items) ? clarificationRequest.items : [];
   if (requestedItems.length) {
     return requestedItems.map((item, questionIndex) => ({
@@ -91,6 +93,16 @@ const getClientCompletionQuestions = (job) => {
   }));
 };
 
+function needsCraftonReview(job, rawJob, questionCount) {
+  if (!job || ["approved", "rfq_ready"].includes(job.reviewStatus)) return false;
+  return (
+    job.clarificationWorkflow?.status === "manual_review_required" ||
+    (questionCount === 0 &&
+      ((job.clarificationRequest?.requires_admin_review && job.reviewStatus === "pending") ||
+        Boolean(rawJob?.result_json?.admin_exceptions?.length)))
+  );
+}
+
 function ClientCompletion({
   lang,
   job,
@@ -107,14 +119,9 @@ function ClientCompletion({
   const items = job.items || [];
   const questions = getClientCompletionQuestions(job).filter((question) => question.question);
   const workflowStatus = job.clarificationWorkflow?.status || "";
-  const adminExceptions = Array.isArray(rawJob?.result_json?.admin_exceptions)
-    ? rawJob.result_json.admin_exceptions
-    : [];
-  const manualReviewRequired =
-    workflowStatus === "manual_review_required" || (adminExceptions.length > 0 && questions.length === 0);
+  const manualReviewRequired = needsCraftonReview(job, rawJob, questions.length);
   const readyForApproval =
-    workflowStatus === "ready_for_approval" ||
-    (questions.length === 0 && items.length > 0 && adminExceptions.length === 0);
+    !manualReviewRequired && (workflowStatus === "ready_for_approval" || (questions.length === 0 && items.length > 0));
   const answerValues = answers || {};
   const answeredCount = questions.filter((question) =>
     String(answerValues[question.questionIndex] || answerValues[question.id] || "").trim()
@@ -259,6 +266,7 @@ function ClientCompletion({
                     </em>
                   </span>
                   <strong>{question.question}</strong>
+                  {question.follow_up_note && <span>{question.follow_up_note}</span>}
                   <textarea
                     value={answer}
                     onChange={(event) => onAnswerChange(question.questionIndex, event.target.value, job.clientAnswers)}
@@ -409,8 +417,9 @@ function ClientFfeIntake({
   const isProcessing = Boolean(rawJob && !analysisReady && !analysisFailed);
   const completionQuestions = analysisReady ? getClientCompletionQuestions(extractedJob) : [];
   const isReadyForApproval =
-    extractedJob?.clarificationWorkflow?.status === "ready_for_approval" ||
-    (analysisReady && completionQuestions.length === 0 && (extractedJob?.items || []).length > 0);
+    !needsCraftonReview(extractedJob, rawJob, completionQuestions.length) &&
+    (extractedJob?.clarificationWorkflow?.status === "ready_for_approval" ||
+      (analysisReady && completionQuestions.length === 0 && (extractedJob?.items || []).length > 0));
   const fileUploaded = Boolean(uploaded || rawJob);
   const uploadFailed = Boolean(fileName && warning && !fileUploaded && !uploading);
   const currentStep = isReadyForApproval ? 3 : analysisReady ? 2 : fileUploaded ? 1 : 0;
