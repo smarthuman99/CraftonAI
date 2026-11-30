@@ -50,15 +50,17 @@ export default function IntakeReportDialog({
     >
       <header className="intake-evidence-header">
         <div>
-          <span className="evidence-readonly">
-            {readOnly && (
-              <>
-                <LockKeyhole size={13} aria-hidden="true" />
-                {lang === "Cn" ? "只读报告" : "Read-only report"}
-              </>
-            )}
-            {statusText && (readOnly ? ` · ${statusText}` : statusText)}
-          </span>
+          {(readOnly || statusText) && (
+            <span className="evidence-readonly">
+              {readOnly && (
+                <>
+                  <LockKeyhole size={13} aria-hidden="true" />
+                  {lang === "Cn" ? "只读报告" : "Read-only report"}
+                </>
+              )}
+              {statusText && (readOnly ? ` · ${statusText}` : statusText)}
+            </span>
+          )}
           <h2 id={titleId}>{title}</h2>
         </div>
         <button

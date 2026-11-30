@@ -6,6 +6,7 @@ import { intakeReviewText } from "../adminI18n";
 
 export default function IntakeEvidenceReview({
   result,
+  sourceName,
   lang,
   hasSourceFile,
   hasHeldRows,
@@ -208,7 +209,7 @@ export default function IntakeEvidenceReview({
         <div className="intake-evidence-bar-copy">
           <FileText size={19} aria-hidden="true" />
           <div>
-            <strong>{label("资料核对", "Document checks")}</strong>
+            <strong>{sourceName || label("资料核对", "Document checks")}</strong>
             <span>
               {readOnly} ·{" "}
               {pendingRows.length

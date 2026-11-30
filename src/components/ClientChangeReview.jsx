@@ -3,7 +3,16 @@ import { callWorkflowAi } from "./workflowAiClient.js";
 import { ChangeRequestList } from "./ClientProjectEditor.jsx";
 import { customerServiceError } from "../customerServiceCopy.js";
 
-export default function ClientChangeReview({ lang, projectId, supabaseClient, onChanged }) {
+export default function ClientChangeReview({
+  lang,
+  projectId,
+  supabaseClient,
+  onChanged,
+  summaryId,
+  expanded,
+  onExpand,
+  hideWhenEmpty = false
+}) {
   const [workspace, setWorkspace] = useState(null),
     [message, setMessage] = useState(""),
     [busy, setBusy] = useState(false);
@@ -58,10 +67,20 @@ export default function ClientChangeReview({ lang, projectId, supabaseClient, on
       setBusy(false);
     }
   };
-  if (!projectId || !supabaseClient) return null;
+  if (!projectId || !supabaseClient || (hideWhenEmpty && !requests.length && !message)) return null;
   return (
-    <details className="client-staff-changes">
-      <summary>
+    <details className="client-staff-changes" open={expanded}>
+      <summary
+        id={summaryId}
+        onClick={
+          onExpand
+            ? (event) => {
+                event.preventDefault();
+                onExpand();
+              }
+            : undefined
+        }
+      >
         {t("客户变更申请", "Client change requests")} · {requests.length}
       </summary>
       <p>

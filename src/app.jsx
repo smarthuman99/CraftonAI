@@ -3,7 +3,7 @@
  * Dual-Facing: (1) Client Website & Portal (2) Internal Backoffice & OpenClaw Console
  */
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { createClient } from "@supabase/supabase-js";
 import * as tus from "tus-js-client";
 import mockData from "./mockData";
@@ -42,7 +42,8 @@ import {
   prepareQuestionRequest,
   reviewOrderAnswer
 } from "./intakeReplyReview.mjs";
-import IntakeReplyReview, { stageCopy } from "./components/IntakeReplyReview";
+import { intakeNextStep, intakeBomSpec, bomSpecColumns, bomSignature } from "./intakeNextStep.mjs";
+import IntakeReplyReview from "./components/IntakeReplyReview";
 const IntakeEvidenceReview = deferredWorkspace(() => import("./components/IntakeEvidenceReview"));
 const ClientFfeIntake = deferredWorkspace(() => import("./components/ClientFfeIntake"));
 import CraftonHomepage from "./components/CraftonHomepage";
@@ -1248,10 +1249,15 @@ function App() {
   const [intakeApprovalSaving, setIntakeApprovalSaving] = useState(false);
   const [clarificationRequestSaving, setClarificationRequestSaving] = useState(false);
   const [intakeBomDraftGenerated, setIntakeBomDraftGenerated] = useState(false);
+  const [verifiedBom, setVerifiedBom] = useState(null);
   const [intakeBomDraftSaving, setIntakeBomDraftSaving] = useState(false);
   const [intakeBomDraftMessage, setIntakeBomDraftMessage] = useState("");
   const [intakeItemFilter, setIntakeItemFilter] = useState("all");
   const [intakeDetailKey, setIntakeDetailKey] = useState("");
+  const rfqDraftSavingRef = useRef(false);
+  const bomSavingRef = useRef(false);
+  const approvalSavingRef = useRef(false);
+  const [intakeFlowMenuOpen, setIntakeFlowMenuOpen] = useState(false);
   const [intakeDisclosure, setIntakeDisclosure] = useState("");
   const [replyReviewJobId, setReplyReviewJobId] = useState(null);
   const replyReviewTriggerRef = useRef(null);
@@ -4965,6 +4971,45 @@ function App() {
     }
   }, [intakeReviewJobs, selectedReviewJobId]);
 
+  const bomProjectId =
+    dbConnected &&
+    adminAccessStatus === "ready" &&
+    currentView === "Backoffice" &&
+    adminWorkspaceMode === "project" &&
+    activeAdminFlow === "intake" &&
+    !["approved", "rfq_ready"].includes(reviewDraft?.reviewStatus) &&
+    reviewDraft?.projectId;
+  const expectedBom = useMemo(
+    () => (bomProjectId && reviewDraft?.items?.length ? bomSignature(reviewDraft.items.map(intakeBomSpec)) : ""),
+    [bomProjectId, reviewDraft?.items]
+  );
+  useEffect(() => {
+    if (!expectedBom || !bomProjectId) return;
+    let active = true;
+    const readSavedBom = async () => {
+      const client = getSupabaseBrowserClient();
+      const rows = [];
+      const pageSize = 500;
+      for (let offset = 0; active; offset += pageSize) {
+        const { data, error } = await client
+          .from("specifications")
+          .select(bomSpecColumns)
+          .eq("project_id", bomProjectId)
+          .order("id")
+          .range(offset, offset + pageSize - 1);
+        if (error || !active) return;
+        rows.push(...data);
+        if (data.length < pageSize) break;
+      }
+      if (active && bomSignature(rows) === expectedBom)
+        setVerifiedBom({ projectId: bomProjectId, signature: expectedBom });
+    };
+    readSavedBom().catch((err) => console.warn("Could not verify the saved intake BOM:", err.message));
+    return () => {
+      active = false;
+    };
+  }, [bomProjectId, expectedBom]);
+
   useEffect(() => {
     if (selectedReviewJobId) safeSetItem("crafton_admin_selected_job_id", selectedReviewJobId);
   }, [selectedReviewJobId]);
@@ -5847,14 +5892,16 @@ function App() {
     const targetJobs = (jobs || []).filter(Boolean);
     if (!targetJobs.length) return [];
 
-    targetJobs.forEach((job) => updateLocalReviewJob(job.id, updates));
     const liveJobs = targetJobs.filter((job) => !String(job.id).startsWith("LOCAL-"));
     if (!window.supabase || !getSupabaseUrl() || !getSupabaseKey() || !liveJobs.length) {
+      const fallbackJobs = getAdminWorkspaceJobs();
+      setIntakeReviewJobs((previous) => (previous.length ? previous : fallbackJobs));
+      targetJobs.forEach((job) => updateLocalReviewJob(job.id, updates));
       return targetJobs.map((job) => ({ ...job, ...updates }));
     }
 
     const context = await getPortalSupabaseContext({ requireAuth: false });
-    if (!context?.client) return targetJobs.map((job) => ({ ...job, ...updates }));
+    if (!context?.client) throw new Error("A staff connection is required to save this order.");
 
     const { data, error } = await context.client
       .from("intake_jobs")
@@ -5931,13 +5978,11 @@ function App() {
           ? "Crafton updated the intake draft. It is ready for Cho approval."
           : ""
     );
-    setIntakeApprovalSaving(false);
     setIntakeBomDraftGenerated(
       Boolean(
         merged.clarificationWorkflow?.bom_draft_ready || merged.clarificationWorkflow?.status === "ready_for_approval"
       )
     );
-    setIntakeBomDraftSaving(false);
     setIntakeBomDraftMessage("");
     setOrder(buildOrderFromReviewDraft(merged));
     setCurrentStageIndex(0);
@@ -6044,19 +6089,7 @@ function App() {
     const rows = (draft?.items || []).map((item) => ({
       project_id: projectId,
       user_id: ownerId,
-      item_type_cn: item.typeCn || item.typeEn || "Custom item",
-      item_type_en: item.typeEn || item.typeCn || "Custom item",
-      quantity: Number(item.qty || 0),
-      material_cn: item.materialCn || item.materialEn || "",
-      material_en: item.materialEn || item.materialCn || "",
-      original_unit_price: Number(item.originalUnitPrice || item.unitPrice || 0),
-      unit_price: Number(item.unitPrice || item.originalUnitPrice || 0),
-      notes_cn: [item.notesCn, item.dimensionsText, item.finish, item.color, item.fireStandard]
-        .filter(Boolean)
-        .join(" / "),
-      notes_en: [item.notesEn, item.dimensionsText, item.finish, item.color, item.fireStandard]
-        .filter(Boolean)
-        .join(" / ")
+      ...intakeBomSpec(item)
     }));
 
     if (rows.length) {
@@ -6073,6 +6106,7 @@ function App() {
 
   const handleApproveIntakeReview = async () => {
     const { selectedJob: job, draft, projectJobs } = getAdminDraftContext();
+    if (approvalSavingRef.current) return;
     if (!job || !draft) {
       setPrequoteNotice("Approval is unavailable because the active project package could not be loaded.");
       return;
@@ -6114,11 +6148,12 @@ function App() {
       reviewed_at: new Date().toISOString()
     };
 
+    setIntakeBomDraftMessage("");
+    approvalSavingRef.current = true;
     setIntakeApprovalSaving(true);
     setPrequoteNotice("Saving approval to Supabase...");
     try {
       const projectId = await ensureIntakeProject(job, draft, 4, projectJobs);
-      const updatedJobs = await persistIntakeJobsUpdate(projectJobs, updates);
       const ownerId = job.user_id || job.requested_by || projectJobs[0]?.user_id || null;
       await syncProjectBomSpecifications(projectId, { ...draft, projectId }, ownerId);
       if (dbConnected && projectId) {
@@ -6145,7 +6180,7 @@ function App() {
             reviewed_at: updates.reviewed_at,
             payload: {
               intake_job_id: job.id,
-              intake_job_ids: draft.jobIds || updatedJobs.map((updatedJob) => updatedJob.id),
+              intake_job_ids: draft.jobIds || projectJobs.map((projectJob) => projectJob.id),
               bom_items: draft.items?.length || 0,
               approval_scope: "item_data_for_rfq",
               ai_concept_geometry_approved: false
@@ -6154,6 +6189,7 @@ function App() {
           if (approvalError) throw approvalError;
         }
       }
+      await persistIntakeJobsUpdate(projectJobs, updates);
       setReviewDraft((previous) =>
         previous ? { ...previous, projectId, reviewStatus: "approved", reviewNotes: updates.review_notes } : previous
       );
@@ -6162,12 +6198,15 @@ function App() {
       );
       setCurrentStageIndex(3);
       addLog("Cho", "Intake draft approved for RFQ preparation.", "Intake draft approved for RFQ preparation.");
-      await loadPrequoteWorkspace();
-      await loadAdminOperationalData();
+      if (dbConnected) {
+        await loadPrequoteWorkspace();
+        await loadAdminOperationalData();
+      }
     } catch (err) {
       console.error("Approve intake review failed:", err);
       setPrequoteNotice(`Approval could not be saved to Supabase: ${err.message || err}`);
     } finally {
+      approvalSavingRef.current = false;
       setIntakeApprovalSaving(false);
     }
   };
@@ -6263,7 +6302,7 @@ function App() {
 
   const handleCreateRfqDraft = async () => {
     const { selectedJob: job, draft, projectJobs } = getAdminDraftContext();
-    if (!job || !draft) return;
+    if (!job || !draft || rfqDraftSavingRef.current) return;
     if (
       projectJobs.some((projectJob) =>
         projectJob.result_json?.spreadsheet_row_review?.held.some((entry) => !entry.decision)
@@ -6276,6 +6315,9 @@ function App() {
     }
 
     const rfqDraft = buildRfqDraft(draft);
+    rfqDraftSavingRef.current = true;
+    setIntakeBomDraftMessage("");
+    setIntakeApprovalSaving(true);
     try {
       const updates = {
         status: "completed",
@@ -6286,7 +6328,6 @@ function App() {
         rfq_created_at: rfqDraft.generated_at
       };
       const projectId = await ensureIntakeProject(job, draft, 6, projectJobs);
-      await persistIntakeJobsUpdate(projectJobs, updates);
       const ownerId = job.user_id || job.requested_by || projectJobs[0]?.user_id || null;
       await syncProjectBomSpecifications(projectId, { ...draft, projectId }, ownerId);
 
@@ -6338,18 +6379,24 @@ function App() {
         if (eventError) throw eventError;
       }
 
+      await persistIntakeJobsUpdate(projectJobs, updates);
       setReviewDraft((prev) =>
         prev ? { ...prev, projectId, rfqDraft, reviewStatus: "rfq_ready", rfqStatus: "draft" } : prev
       );
       setPrequoteNotice("RFQ workspace opened. The bilingual inquiry table will be generated from the approved BOM.");
       setCurrentStageIndex(5);
       addLog("Cho", "RFQ draft package created.", "RFQ draft package created.");
-      await loadPrequoteWorkspace();
-      await loadAdminOperationalData();
+      if (dbConnected) {
+        await loadPrequoteWorkspace();
+        await loadAdminOperationalData();
+      }
       setActiveAdminFlow("sourcing");
     } catch (err) {
       console.error("Create RFQ draft failed:", err);
       setPrequoteNotice(`RFQ draft could not be saved: ${err.message || err}`);
+    } finally {
+      rfqDraftSavingRef.current = false;
+      setIntakeApprovalSaving(false);
     }
   };
 
@@ -8002,12 +8049,13 @@ function App() {
     const draft = isSameDraftProject ? reviewDraft : mergedDraft || reviewDraft || selectedNormalized;
     const projectJobIds = new Set(selectedProjectJobIds);
     const projectJobs = jobs.filter((job) => projectJobIds.has(job.id));
-    const bomItems = draft?.items?.length ? draft.items : dbConnected ? [] : order.items;
+    const bomItems = draft ? draft.items || [] : dbConnected ? [] : order.items;
     return { jobs, selectedJob, selectedNormalized, selectedProject, projectJobs, draft, bomItems };
   };
 
-  const renderIntakeFlowWorkspace = () => {
-    const { jobs, selectedJob, projectJobs, draft, bomItems } = getAdminDraftContext();
+  const renderIntakeFlowWorkspace = (context = getAdminDraftContext()) => {
+    const { jobs, selectedJob, selectedProject, projectJobs, draft, bomItems } = context;
+    const label = (cn, en) => (lang === "Cn" ? cn : en);
     const clientGroups = buildClientGroupsFromJobs(jobs);
     const hasActiveIntake = Boolean(draft) || (!dbConnected && Boolean(order.orderId));
     const hasVerifiedAdminAccess = !dbConnected || (supabaseAuthReady && adminAccessStatus === "ready");
@@ -8030,8 +8078,7 @@ function App() {
     };
     addSourceFile(sourceFile);
     for (const job of projectJobs) {
-      if (selectedJob?.project_id && job.project_id === selectedJob.project_id)
-        addSourceFile(getIntakeFileFromJob(job));
+      addSourceFile(getIntakeFileFromJob(job));
     }
     const uploadedAssets = [...projectFiles.values()];
     if (draft?.fileName && !uploadedAssets.some((asset) => asset.name === draft.fileName)) {
@@ -8054,20 +8101,22 @@ function App() {
       : [];
     const referenceAssets = [...uploadedAssets, ...catalogueAssets];
     const hasSpecificationEvidence = hasUploadedEvidence || catalogueAssets.length > 0;
-    const heldReviewJobs = [...projectJobs, ...(selectedJob?.pending_source_imports || [])].filter((job) =>
-      job.result_json?.spreadsheet_row_review?.held?.some((entry) => !entry.decision)
-    );
+    const heldReviewJobs = [
+      ...new Map(
+        projectJobs
+          .flatMap((job) => [job, ...(job.pending_source_imports || [])])
+          .filter((job) => job.result_json?.spreadsheet_row_review?.held?.some((row) => !row.decision))
+          .map((job) => [job.id, job])
+      ).values()
+    ];
     const heldReviewTarget = heldReviewJobs.find((job) => job.id === selectedJob?.id) || heldReviewJobs[0];
-    const hasSourceFile = Boolean(
-      downloadClient && uploadedAssets.some(({ file }) => file?.storage_bucket && file.storage_path)
-    );
     const openReviewDestination = (section, sourceJobId = heldReviewTarget?.id) => {
       if (section === "clarification") {
         openReplyReview();
         return;
       }
       setReplyReviewJobId(null);
-      if (section !== "rows") setIntakeDisclosure(section);
+      setIntakeDisclosure(section === "rows" ? "source" : section);
       window.requestAnimationFrame(() => {
         const target = document.getElementById(
           section === "rows" ? `intake-row-review-${sourceJobId}` : `intake-review-${section}`
@@ -8078,10 +8127,12 @@ function App() {
         target.scrollIntoView({ block: "center" });
       });
     };
-    function openReplyReview(event, itemRecord) {
-      const source = itemRecord
-        ? questionSources.find((s) => itemRecord.item.sourceJobIds?.includes(s.job.id)) || mainQuestionSource
-        : mainQuestionSource;
+    function openReplyReview(event, itemRecord, sourceJob) {
+      const source =
+        sourceJob ||
+        (itemRecord
+          ? questionSources.find((s) => itemRecord.item.sourceJobIds?.includes(s.job.id)) || mainQuestionSource
+          : mainQuestionSource);
       if (!source) return;
       replyReviewTriggerRef.current =
         (!itemRecord && event?.currentTarget) || document.getElementById("intake-review-trigger");
@@ -8115,12 +8166,20 @@ function App() {
       item.note || item.notesEn || item.notesCn || item.notes_en || item.notes_cn || "-"
     ]);
 
-    const approvalRows = getApprovalsForStage("S04").map((approval) => [
-      approval.approval_type || approval.id,
-      approval.status || "pending",
-      approval.reviewer_name || approval.actor || approval.created_by || "-",
-      formatAdminDate(approval.reviewed_at || approval.created_at)
-    ]);
+    const approvalRows = getApprovalsForStage("S04")
+      .filter(
+        (approval) =>
+          (draft?.projectId && approval.project_id === draft.projectId) ||
+          projectJobs.some(
+            (job) => job.id === approval.payload?.intake_job_id || approval.payload?.intake_job_ids?.includes(job.id)
+          )
+      )
+      .map((approval) => [
+        approval.approval_type || approval.id,
+        approval.status || "pending",
+        approval.reviewer_name || approval.actor || approval.created_by || "-",
+        formatAdminDate(approval.reviewed_at || approval.created_at)
+      ]);
 
     const derivedMissingQuestions = isSetFurnitureIntake
       ? [
@@ -8228,6 +8287,7 @@ function App() {
     ];
 
     const handleGenerateBomDraft = async () => {
+      if (bomSavingRef.current) return;
       if (!bomRows.length) {
         const message = "BOM/spec draft cannot be generated yet because no order item rows were parsed.";
         setIntakeBomDraftMessage(message);
@@ -8242,6 +8302,7 @@ function App() {
         return;
       }
 
+      bomSavingRef.current = true;
       setIntakeBomDraftSaving(true);
       setIntakeBomDraftMessage("Linking all project orders and saving the BOM to Supabase...");
       try {
@@ -8249,6 +8310,7 @@ function App() {
         const ownerId = selectedJob?.user_id || selectedJob?.requested_by || projectJobs[0]?.user_id || null;
         await syncProjectBomSpecifications(projectId, { ...draft, projectId }, ownerId);
         setReviewDraft((previous) => (previous ? { ...previous, projectId } : previous));
+        if (projectId) setVerifiedBom({ projectId, signature: bomSignature(draft.items.map(intakeBomSpec)) });
         setIntakeBomDraftGenerated(true);
         const message = `BOM and bilingual specification draft generated from ${draft?.orderCount || projectJobs.length || 1} project order${(draft?.orderCount || projectJobs.length || 1) === 1 ? "" : "s"} and ${bomRows.length} furniture item${bomRows.length === 1 ? "" : "s"}. Review S03 before approval.`;
         setIntakeBomDraftMessage(message);
@@ -8260,6 +8322,7 @@ function App() {
         setIntakeBomDraftMessage(message);
         setPrequoteNotice(message);
       } finally {
+        bomSavingRef.current = false;
         setIntakeBomDraftSaving(false);
       }
     };
@@ -8327,7 +8390,6 @@ function App() {
       return { item, index, key, drawing, drawingUrl };
     });
     const itemQuestionMap = new Map(intakeItemRecords.map((record) => [record.key, []]));
-    const projectQuestions = [];
 
     missingQuestions.forEach((question, questionIndex) => {
       const scoredMatches = intakeItemRecords
@@ -8341,7 +8403,6 @@ function App() {
       const entry = { question, questionIndex };
 
       if (uniqueMatch) itemQuestionMap.set(uniqueMatch.key, [...(itemQuestionMap.get(uniqueMatch.key) || []), entry]);
-      else projectQuestions.push(entry);
     });
 
     const enrichedIntakeItems = intakeItemRecords.map((record) => {
@@ -8386,41 +8447,13 @@ function App() {
       if (intakeItemFilter === "ready") return record.actionCount === 0;
       return true;
     });
-    const itemActionCount = enrichedIntakeItems.reduce((total, record) => total + record.actionCount, 0);
-    const totalActionCount = projectQuestions.length + itemActionCount;
-    const conceptDrawingCount = enrichedIntakeItems.filter((record) => isAiConceptDrawing(record.drawing)).length;
-    const approvalBlockerCount = missingQuestions.length + (bomRows.length ? 0 : 1);
-    const approvalBlockerCopy = [
-      missingQuestions.length
-        ? `${missingQuestions.length} client clarification${missingQuestions.length === 1 ? "" : "s"}`
-        : "",
-      !bomRows.length ? "a generated BOM" : ""
-    ]
-      .filter(Boolean)
-      .join(" and ");
-    const handleApprovalAttempt = (event) => {
-      if (hasMissingInfo || hasQuestionTask) {
-        setPrequoteNotice(
-          lang === "Cn" ? "请先完成订单问题，再继续审批。" : "Complete the order questions before approving."
-        );
-        openReplyReview(event);
-        return;
-      }
-      if (!bomRows.length) {
-        setPrequoteNotice("Approval is not ready: generate the project BOM before approving the package.");
-        return;
-      }
-      handleApproveIntakeReview();
-    };
     const readyItemCount = enrichedIntakeItems.filter((record) => record.actionCount === 0).length;
     const totalPieces = bomItems.reduce((total, item) => total + parseIntakeQuantity(item), 0);
-    const completenessDone = completenessItems.filter((item) => item.state === "done").length;
     const selectedIntakeItem = enrichedIntakeItems.find((record) => record.key === intakeDetailKey) || null;
     const currentProjectName =
       draft?.projectName || (!dbConnected ? order.orderId : "") || (lang === "Cn" ? "当前客户项目" : "Client project");
     const currentClientName = draft?.clientName || order.clientName || "Client pending";
     const currentDestination = draft?.destination || order.projectLocation || "Destination pending";
-    const currentOrderCount = draft?.orderCount || projectJobs.length || 1;
     const displayItemField = (cn, en, fallback) => {
       const values = lang === "Cn" ? [cn, en] : [en, cn];
       return (
@@ -8443,7 +8476,11 @@ function App() {
       displayItemField(item.materialCn || item.material_cn, item.materialEn || item.material_en, "Material to confirm");
     const questionSources = projectJobs.map((job) => {
       const orderDraft = normalizeReviewJob(job);
-      const candidates = (projectJobs.length === 1 ? missingQuestions : orderDraft.questions).map((question) => ({
+      const projectGaps =
+        job.id === selectedJob?.id ? derivedMissingQuestions.filter((q) => missingQuestions.includes(q)) : [];
+      const candidates = (
+        projectJobs.length === 1 ? missingQuestions : [...new Set([...orderDraft.questions, ...projectGaps])]
+      ).map((question) => ({
         question,
         required: true
       }));
@@ -8472,13 +8509,10 @@ function App() {
     const mainQuestionSource =
       questionSources.find((s) => s.view.stage === "review") ||
       questionSources.find((s) => s.view.stage === "ask") ||
-      questionSources.find((s) => s.view.stage !== "done") ||
+      questionSources.find((s) => s.view.stage === "waiting" || s.view.stage === "processing") ||
+      questionSources.find((s) => s.view.stage === "internal") ||
       questionSources[0];
     const activeQuestionSource = questionSources.find((s) => s.job.id === replyReviewJobId);
-    const hasQuestionTask = questionSources.some((s) =>
-      ["ask", "review", "waiting", "processing"].includes(s.view.stage)
-    );
-    const intakeProgressIndex = liveRfqPackage ? 4 : isIntakeApproved ? 3 : intakeBomDraftGenerated ? 2 : 1;
     const saveQuestionAction = async (job, action) => {
       const source = questionSources.find((s) => s.job.id === job.id);
       if (!source) throw new Error("stale");
@@ -8537,6 +8571,9 @@ function App() {
         result_json: { ...patch.result_json, items: job.result_json?.items || patch.result_json.items }
       });
     };
+    const bomReady =
+      intakeBomDraftGenerated ||
+      Boolean(expectedBom && verifiedBom?.projectId === draft?.projectId && verifiedBom?.signature === expectedBom);
     const intakeStages = [
       { code: "S01", label: "Order brief", detail: "Source received" },
       {
@@ -8549,7 +8586,7 @@ function App() {
       {
         code: "S03",
         label: "BOM & concept views",
-        detail: intakeBomDraftGenerated ? "Draft generated" : "Ready after review"
+        detail: bomReady || isIntakeApproved ? "Draft generated" : "Ready after review"
       },
       {
         code: "S04",
@@ -8558,29 +8595,167 @@ function App() {
       },
       { code: "S05", label: "RFQ", detail: liveRfqPackage ? "Package ready" : "Not started" }
     ];
-    const primaryWorkflowAction = liveRfqPackage
-      ? {
-          label: "Open RFQ workspace",
-          onClick: () => setActiveAdminFlow("sourcing"),
-          disabled: false
-        }
-      : hasQuestionTask
-        ? null
-        : !bomRows.length
-          ? { label: "Waiting for parsed items", onClick: () => {}, disabled: true }
-          : isIntakeApproved
-            ? { label: "Create RFQ package", onClick: handleCreateRfqDraft, disabled: intakeApprovalSaving }
-            : !intakeBomDraftGenerated && !isIntakeApproved
-              ? {
-                  label: intakeBomDraftSaving ? "Saving project BOM..." : "Generate BOM & spec",
-                  onClick: handleGenerateBomDraft,
-                  disabled: intakeBomDraftSaving
-                }
-              : {
-                  label: intakeApprovalSaving ? "Saving approval..." : "Approve checked package",
-                  onClick: handleApproveIntakeReview,
-                  disabled: intakeApprovalSaving
-                };
+    const changesProjectId = draft?.projectId || selectedJob?.project_id;
+    const step = intakeNextStep({
+      changes: dbConnected && changesProjectId && selectedProject?.openChangeRequests,
+      held: heldReviewJobs.length,
+      questionStage: mainQuestionSource?.view.stage,
+      approved: isIntakeApproved,
+      rfqReady: Boolean(liveRfqPackage || (!dbConnected && draft?.reviewStatus === "rfq_ready" && draft.rfqDraft)),
+      hasItems: bomRows.length > 0,
+      checkEmptySource: hasSpecificationEvidence && !draft?.questions?.length,
+      missing: hasMissingInfo && Boolean(mainQuestionSource),
+      bomReady
+    });
+    const questionStep = ["ask", "review", "waiting", "processing"].includes(step);
+    const intakeProgressIndex =
+      step === "source"
+        ? 0
+        : ["rfq", "sourcing"].includes(step)
+          ? 4
+          : step === "approval"
+            ? 3
+            : ["bom", "checkBom"].includes(step)
+              ? 2
+              : 1;
+    const reviewCount = mainQuestionSource?.view.entries.filter((q) => q.state === "answered").length || 0;
+    const heldCount = heldReviewJobs.reduce(
+      (n, job) => n + job.result_json.spreadsheet_row_review.held.filter((row) => !row.decision).length,
+      0
+    );
+    const steps = {
+      review: [
+        label("复核客户回复", "Review client answers"),
+        label(
+          `有 ${reviewCount} 条回复待复核。逐条对照原件后，确认答案或继续追问。`,
+          `Review the ${reviewCount} pending client ${reviewCount === 1 ? "answer" : "answers"} against the source, then confirm or follow up.`
+        ),
+        openReplyReview
+      ],
+      ask: [
+        label("整理待提问内容", "Prepare client questions"),
+        label(
+          "勾选仍需客户确认的内容，检查后发送。",
+          "Select the outstanding details, then check and send the questions."
+        ),
+        openReplyReview
+      ],
+      waiting: [
+        label("查看已发问题", "View sent questions"),
+        label(
+          "已发给客户，暂时无需操作。客户回复后，在这里复核。",
+          "The client has the questions. Their answers will be ready to review here."
+        ),
+        openReplyReview
+      ],
+      processing: [
+        label("查看回复进度", "View reply progress"),
+        label(
+          "客户已回复，系统正在整理。完成后再复核答案。",
+          "The client has replied. Review the answers here once processing finishes."
+        ),
+        openReplyReview
+      ],
+      rows: [
+        label("核对来源行", "Review source rows"),
+        label(
+          `有 ${heldCount} 条家具记录需要与原表核对。选中正确行，或排除重复项。`,
+          `Check ${heldCount} furniture ${heldCount === 1 ? "row" : "rows"} against the source and exclude any duplicates.`
+        ),
+        () => openReviewDestination("rows")
+      ],
+      changes: [
+        label("审核客户变更", "Review client changes"),
+        label(
+          "查看客户提出的修改及其影响，再记录处理意见。",
+          "Check the proposed changes and their impact, then record your decision."
+        ),
+        () => openReviewDestination("changes")
+      ],
+      source: [
+        label("查看订单原件", "View source documents"),
+        label(
+          "暂时没有可用的家具明细，请先查看订单原件和核对报告。",
+          "No furniture lines are available yet. Check the source files and document report."
+        ),
+        () => openReviewDestination("source")
+      ],
+      checkBom: [
+        label("核对原件与清单", "Check sources and line items"),
+        label(
+          "客户问题已处理。请对照原件检查规格，再生成物料清单。",
+          "Client questions are settled. Check the specifications against the source before generating the BOM."
+        ),
+        () => openReviewDestination("source")
+      ],
+      bom: [
+        label("生成物料清单", "Generate BOM"),
+        label(
+          "订单资料已齐。生成物料清单后，继续订单审批。",
+          "The order details are ready. Generate the bill of materials to continue to approval."
+        ),
+        handleGenerateBomDraft
+      ],
+      approval: [
+        label("检查并审批订单", "Review order for approval"),
+        label(
+          "检查物料清单，按需填写审核备注，再确认批准。",
+          "Check the BOM, add a review note if needed, then confirm approval."
+        ),
+        () => openReviewDestination("approval")
+      ],
+      rfq: [
+        label("创建询价包", "Create RFQ package"),
+        label(
+          "订单已批准，可以用已核准的规格建立供应商询价包。",
+          "The order is approved. Create a supplier RFQ from its specifications."
+        ),
+        handleCreateRfqDraft
+      ],
+      sourcing: [
+        label("进入供应商报价", "Open supplier quotes"),
+        label("询价包已建立，下一步跟进供应商报价。", "The RFQ is ready. Continue with supplier quotes."),
+        () => selectAdminFlow("sourcing")
+      ]
+    };
+    const [actionText, guidance, act] = steps[step];
+    const nextTitle =
+      {
+        waiting: label("等待客户回复", "Awaiting client reply"),
+        processing: label("正在整理回复", "Processing answers"),
+        changes: label("客户变更申请", "Client change requests"),
+        rows: label("来源行待核对", "Source rows to check"),
+        source: label("核对订单原件", "Check order documents"),
+        bom: label("物料清单", "Bill of materials"),
+        rfq: label("准备供应商询价", "Prepare supplier RFQ"),
+        sourcing: label("供应商报价", "Supplier quotes"),
+        checkBom: label("核对家具规格", "Check furniture specifications")
+      }[step] ||
+      (questionStep ? label("订单问题", "Order questions") : adminText(intakeStages[intakeProgressIndex].label, lang));
+    const progressOnly = step === "waiting" || step === "processing";
+    const working = intakeApprovalSaving || intakeBomDraftSaving;
+    const canApprove =
+      bomReady &&
+      bomRows.length > 0 &&
+      !heldCount &&
+      !hasMissingInfo &&
+      !questionSources.some((source) => ["ask", "review", "processing", "waiting"].includes(source.view.stage));
+    const toggleSection = (section) => setIntakeDisclosure((current) => (current === section ? "" : section));
+    const sectionButton = (key, title, detail) => (
+      <button
+        type="button"
+        id={`intake-review-${key}`}
+        aria-controls={`intake-panel-${key}`}
+        aria-expanded={intakeDisclosure === key}
+        onClick={() => toggleSection(key)}
+      >
+        <span>
+          <strong>{title}</strong>
+          <small>{detail}</small>
+        </span>
+        <i className="fa-solid fa-chevron-down" aria-hidden="true" />
+      </button>
+    );
 
     if (hasVerifiedAdminAccess && hasActiveIntake) {
       return (
@@ -8619,123 +8794,43 @@ function App() {
             </details>
           )}
 
-          <section className="intake-next-hero" aria-labelledby="intake-next-project-title">
-            <div className="intake-next-hero-copy">
-              <span className="intake-next-kicker">Active project · S01–S05</span>
-              <h2 id="intake-next-project-title">{currentProjectName}</h2>
-              <p>
-                {currentClientName} <span aria-hidden="true">·</span> {currentDestination}{" "}
-                <span aria-hidden="true">·</span> {`${currentOrderCount} order${currentOrderCount === 1 ? "" : "s"}`}
-              </p>
-            </div>
-            <div className="intake-next-hero-action">
-              <span className={`intake-next-status ${totalActionCount ? "attention" : "ready"}`}>
-                {totalActionCount
-                  ? `${totalActionCount} action${totalActionCount === 1 ? "" : "s"} needed`
-                  : "Ready for next step"}
-              </span>
-              {primaryWorkflowAction && (
-                <button
-                  type="button"
-                  className="intake-next-primary"
-                  onClick={primaryWorkflowAction.onClick}
-                  disabled={primaryWorkflowAction.disabled}
-                >
-                  {primaryWorkflowAction.label}
-                  <i className="fa-solid fa-arrow-right" aria-hidden="true"></i>
-                </button>
-              )}
-            </div>
-            <div className="intake-next-metrics" aria-label="Project summary">
+          <section className="intake-action-card" aria-labelledby="intake-next-project-title">
+            <div className="intake-order-heading">
               <div>
-                <strong>{totalPieces || "—"}</strong>
-                <span>Pieces</span>
+                <span>{label("接收客户订单", "Order intake")}</span>
+                <h2 id="intake-next-project-title">{currentProjectName}</h2>
               </div>
-              <div>
-                <strong>{bomItems.length}</strong>
-                <span>Line items</span>
-              </div>
-              <div>
-                <strong>
-                  {completenessDone}/{completenessItems.length}
-                </strong>
-                <span>Brief complete</span>
-              </div>
-              <div className={totalActionCount ? "attention" : ""}>
-                <strong>{totalActionCount}</strong>
-                <span>Need action</span>
-              </div>
+              <small>
+                {currentClientName} · {currentDestination}
+              </small>
             </div>
-          </section>
-
-          <section className="intake-next-stage-card" aria-labelledby="intake-next-stage-title">
-            <div className="intake-next-section-title">
+            <div className="intake-action-body">
               <div>
-                <span className="intake-next-kicker">Workflow</span>
-                <h3 id="intake-next-stage-title">Project stage</h3>
+                <p className="intake-action-caption">
+                  {progressOnly ? label("当前进度", "Current status") : label("下一步", "Next step")}
+                </p>
+                <h3>{nextTitle}</h3>
+                <p>{guidance}</p>
               </div>
-              <span>
-                {lang === "Cn" ? "当前阶段" : "Current"} · {intakeStages[intakeProgressIndex].label}
-              </span>
-            </div>
-            <div className="intake-next-stage-track">
-              {intakeStages.map((stage, index) => (
-                <div
-                  className={
-                    index < intakeProgressIndex ? "complete" : index === intakeProgressIndex ? "current" : "upcoming"
-                  }
-                  key={stage.code}
-                >
-                  <span className="intake-next-stage-line"></span>
-                  <small>{stage.code}</small>
-                  <strong>{stage.label}</strong>
-                  <p>{stage.detail}</p>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <IntakeEvidenceReview
-            key={selectedJob?.id}
-            result={safeJsonObject(selectedJob?.result_json, {})}
-            lang={lang}
-            hasSourceFile={hasSourceFile}
-            hasHeldRows={Boolean(heldReviewTarget)}
-            hasReplyReview={Boolean(mainQuestionSource)}
-            awaitingClient={mainQuestionSource?.view.stage === "waiting"}
-            approved={isIntakeApproved}
-            onNavigate={openReviewDestination}
-          />
-          {heldReviewJobs.map((job) => (
-            <SpreadsheetRowReview key={job.id} job={job} command={handleClientProjectCommand} lang={lang} />
-          ))}
-
-          {mainQuestionSource && (
-            <section
-              className="intake-next-project-action order-question-card"
-              aria-label={lang === "Cn" ? "订单问题" : "Order questions"}
-            >
-              <div>
-                <i className="fa-regular fa-comments" aria-hidden="true" />
-                <div>
-                  <strong>{lang === "Cn" ? "订单问题" : "Order questions"}</strong>
-                  <p>{stageCopy[mainQuestionSource.view.stage][lang === "Cn" ? 0 : 1]}</p>
-                </div>
-              </div>
-              <button id="intake-review-trigger" type="button" aria-haspopup="dialog" onClick={openReplyReview}>
-                {mainQuestionSource.view.stage === "waiting" ||
-                mainQuestionSource.view.stage === "processing" ||
-                mainQuestionSource.view.approved
-                  ? lang === "Cn"
-                    ? "查看进度"
-                    : "View progress"
-                  : lang === "Cn"
-                    ? "处理问题"
-                    : "Open questions"}{" "}
+              <button
+                type="button"
+                id={questionStep ? "intake-review-trigger" : undefined}
+                className="intake-next-primary"
+                aria-haspopup={questionStep ? "dialog" : undefined}
+                onClick={act}
+                disabled={working}
+              >
+                {working ? label("正在保存…", "Saving…") : actionText}
                 <i className="fa-solid fa-arrow-right" aria-hidden="true" />
               </button>
-            </section>
+            </div>
+          </section>
+          {(intakeBomDraftMessage || prequoteNotice) && (
+            <div className="intake-next-notice" role="status">
+              {intakeBomDraftMessage || prequoteNotice}
+            </div>
           )}
+
           {activeQuestionSource && (
             <IntakeReplyReview
               key={activeQuestionSource.job.id}
@@ -8749,299 +8844,373 @@ function App() {
               lang={lang}
               triggerRef={replyReviewTriggerRef}
               onClose={() => setReplyReviewJobId(null)}
-              onNavigate={(section) => openReviewDestination(section, activeQuestionSource.job.id)}
+              continueLabel={actionText}
+              continueHint={guidance}
+              onContinue={() => {
+                if (questionStep) {
+                  openReplyReview();
+                  return;
+                }
+                setReplyReviewJobId(null);
+                act();
+              }}
               onSave={saveQuestionAction}
               downloadClient={downloadClient}
-              hasHeldRows={heldReviewJobs.some((job) => job.id === activeQuestionSource.job.id)}
             />
           )}
 
-          <section className="intake-next-items-card" aria-labelledby="intake-next-items-title">
-            <div className="intake-next-items-header">
-              <div>
-                <span className="intake-next-kicker">Order workspace</span>
-                <h3 id="intake-next-items-title">Line items</h3>
-                <p>Specifications, drawings and outstanding decisions are organised on the product they belong to.</p>
+          <section
+            className="intake-next-disclosures intake-organized"
+            aria-label={label("订单明细与记录", "Order details and records")}
+          >
+            {sectionButton(
+              "items",
+              label("家具明细与图纸", "Furniture and drawings"),
+              label(
+                `${bomItems.length} 款家具 · 共 ${totalPieces} 件`,
+                `${bomItems.length} furniture lines · ${totalPieces} pieces`
+              )
+            )}
+            <div id="intake-panel-items" hidden={intakeDisclosure !== "items"} className="intake-lines-panel">
+              {intakeDisclosure === "items" && (
+                <>
+                  <div className="intake-next-item-filters" role="group" aria-label="Filter line items">
+                    {[
+                      ["all", `All ${enrichedIntakeItems.length}`],
+                      [
+                        "action",
+                        label(
+                          `有待核对项 ${enrichedIntakeItems.length - readyItemCount}`,
+                          `To check ${enrichedIntakeItems.length - readyItemCount}`
+                        )
+                      ],
+                      ["ready", label(`无待核对项 ${readyItemCount}`, `No checks ${readyItemCount}`)]
+                    ].map(([value, label]) => (
+                      <button
+                        type="button"
+                        className={intakeItemFilter === value ? "active" : ""}
+                        aria-pressed={intakeItemFilter === value}
+                        onClick={() => setIntakeItemFilter(value)}
+                        key={value}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {filteredIntakeItems.length ? (
+                    <div className="intake-next-items-table">
+                      <div className="intake-next-items-labels" aria-hidden="true">
+                        <span>Item</span>
+                        <span>Qty</span>
+                        <span>Specification</span>
+                        <span>Drawing</span>
+                        <span>{label("详情", "Details")}</span>
+                      </div>
+                      {filteredIntakeItems.map((record) => {
+                        const { item, index, drawing, drawingUrl, actionCount } = record;
+                        const itemImageUrl = item.imageUrl || item.image_url || "";
+                        const itemName = itemDisplayName(item, index);
+                        const itemCode =
+                          item.sku ||
+                          item.skuCode ||
+                          item.itemNo ||
+                          item.id ||
+                          `ITEM ${String(index + 1).padStart(2, "0")}`;
+                        const material = itemDisplayMaterial(item);
+                        const dimensions =
+                          item.dimensionsText ||
+                          item.dimensions_text ||
+                          formatDimensionPayload(item.dimensions || {}) ||
+                          "Dimensions pending";
+                        return (
+                          <article
+                            className={`intake-next-item-row ${actionCount ? "needs-action" : ""}`}
+                            key={record.key}
+                          >
+                            <div className="intake-next-item-identity">
+                              <div className="intake-next-item-thumb">
+                                {itemImageUrl || item.thumbnailRef ? (
+                                  <PortalImage src={itemImageUrl} reference={item.thumbnailRef} alt="" />
+                                ) : drawingUrl ? (
+                                  <PortalImage
+                                    src={drawingUrl}
+                                    reference={item.technicalDrawing?.thumbnailRef}
+                                    alt=""
+                                  />
+                                ) : (
+                                  <span>{String(index + 1).padStart(2, "0")}</span>
+                                )}
+                              </div>
+                              <div>
+                                <strong>{itemName}</strong>
+                                <small translate="no">{itemCode}</small>
+                              </div>
+                            </div>
+                            <div className="intake-next-item-qty" data-label="Qty">
+                              {item.qtyDisplay || item.qty || item.quantity || "—"}
+                            </div>
+                            <div className="intake-next-item-spec" data-label="Specification">
+                              <strong>{material}</strong>
+                              <small>{dimensions}</small>
+                            </div>
+                            <div className="intake-next-item-drawing" data-label="Drawing">
+                              {drawingUrl ? (
+                                <a
+                                  href={drawingUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title={lang === "Cn" ? `打开「${itemName}」的图纸` : `Open ${itemName} drawing`}
+                                >
+                                  <PortalImage
+                                    src={drawingUrl}
+                                    reference={item.technicalDrawing?.thumbnailRef}
+                                    alt={lang === "Cn" ? `${itemName}图纸` : `${itemName} drawing`}
+                                  />
+                                </a>
+                              ) : (
+                                <span className="intake-next-drawing-placeholder">
+                                  <i className="fa-regular fa-image" aria-hidden="true"></i>
+                                </span>
+                              )}
+                              <small>
+                                {isManufacturingDrawing(drawing)
+                                  ? "Supplier approved"
+                                  : isAiConceptDrawing(drawing)
+                                    ? "Concept"
+                                    : drawing.status === "generating"
+                                      ? "Generating"
+                                      : "Pending"}
+                              </small>
+                            </div>
+                            <div className="intake-next-item-decision" data-label={label("详情", "Details")}>
+                              <button
+                                type="button"
+                                className={actionCount ? "action" : "review"}
+                                onClick={() => setIntakeDetailKey(record.key)}
+                              >
+                                {label("查看单品", "View item")}
+                                <i className="fa-solid fa-chevron-right" aria-hidden="true"></i>
+                              </button>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="intake-next-filter-empty">No line items match this filter.</div>
+                  )}
+                </>
+              )}
+            </div>
+            {sectionButton(
+              "source",
+              label("订单原件与资料核对", "Source files and document checks"),
+              heldCount
+                ? label(`${heldCount} 条来源行待确认`, `${heldCount} source rows to check`)
+                : step === "checkBom"
+                  ? label("对照原件确认规格", "Check specifications against source")
+                  : label("只读 · 原始文件与核对报告", "Read only · Original files and report")
+            )}
+            <div
+              id="intake-panel-source"
+              hidden={intakeDisclosure !== "source"}
+              className="intake-next-disclosure-panel"
+            >
+              {questionSources.map((source) => (
+                <IntakeEvidenceReview
+                  key={source.job.id}
+                  sourceName={
+                    questionSources.length > 1
+                      ? source.file?.original_name || source.job.project_name || source.job.id
+                      : ""
+                  }
+                  result={safeJsonObject(source.job.result_json, {})}
+                  lang={lang}
+                  hasSourceFile={Boolean(downloadClient && source.file?.storage_bucket && source.file?.storage_path)}
+                  hasHeldRows={heldReviewJobs.some((job) => job.id === source.job.id)}
+                  hasReplyReview={true}
+                  awaitingClient={source.view.stage === "waiting"}
+                  approved={isIntakeApproved}
+                  onNavigate={(section) =>
+                    section === "clarification"
+                      ? openReplyReview(null, null, source)
+                      : openReviewDestination(section, source.job.id)
+                  }
+                />
+              ))}
+              {heldReviewJobs.map((job) => (
+                <SpreadsheetRowReview key={job.id} job={job} command={handleClientProjectCommand} lang={lang} />
+              ))}
+
+              <div className="intake-next-source-summary">
+                <div>
+                  <span>Client</span>
+                  <strong>{currentClientName}</strong>
+                </div>
+                <div>
+                  <span>Destination</span>
+                  <strong>{currentDestination}</strong>
+                </div>
+                <div>
+                  <span>{label("期望到货日期", "Requested arrival date")}</span>
+                  <strong>{draft?.desiredDeliveryDate || draft?.deliveryWindow || "Pending"}</strong>
+                </div>
+                <div>
+                  <span>Submitted</span>
+                  <strong>{formatAdminDate(draft?.createdAt || selectedJob?.created_at || order.createdDate)}</strong>
+                </div>
               </div>
-              <div className="intake-next-item-filters" role="group" aria-label="Filter line items">
-                {[
-                  ["all", `All ${enrichedIntakeItems.length}`],
-                  ["action", `Need action ${enrichedIntakeItems.length - readyItemCount}`],
-                  ["ready", `Ready ${readyItemCount}`]
-                ].map(([value, label]) => (
+              <div className="intake-next-document-list">
+                {referenceAssets.length ? (
+                  referenceAssets.map((asset) => (
+                    <div key={asset.id}>
+                      <span>
+                        {String(asset.type || "FILE")
+                          .toUpperCase()
+                          .slice(0, 12)}
+                      </span>
+                      <IntakeSourceFilename asset={asset} client={downloadClient} lang={lang} />
+                    </div>
+                  ))
+                ) : (
+                  <p>No source file is attached to this intake yet.</p>
+                )}
+              </div>
+
+              {step === "source" && mainQuestionSource && !isIntakeApproved && (
+                <button type="button" className="evidence-secondary" onClick={openReplyReview}>
+                  {label("需要补充原件？打开订单问题", "Need another source file? Open order questions")}
+                </button>
+              )}
+              {step === "checkBom" && (
+                <div className="intake-panel-action">
+                  <button type="button" className="evidence-secondary" onClick={() => openReviewDestination("items")}>
+                    {label("查看家具规格", "View furniture specifications")}
+                  </button>
                   <button
                     type="button"
-                    className={intakeItemFilter === value ? "active" : ""}
-                    aria-pressed={intakeItemFilter === value}
-                    onClick={() => setIntakeItemFilter(value)}
-                    key={value}
+                    className="intake-next-primary"
+                    disabled={working}
+                    onClick={handleGenerateBomDraft}
                   >
-                    {label}
+                    {label("已核对，生成物料清单", "Sources checked · Generate BOM")}
                   </button>
+                </div>
+              )}
+            </div>
+            {!questionStep && mainQuestionSource && (
+              <button type="button" id="intake-review-trigger" onClick={openReplyReview} aria-haspopup="dialog">
+                <span>
+                  <strong>{label("订单问题", "Order questions")}</strong>
+                  <small>{label("提问、客户回复与复核记录", "Questions, client answers and review history")}</small>
+                </span>
+                <i className="fa-solid fa-arrow-right" aria-hidden="true" />
+              </button>
+            )}
+            {changesProjectId && dbConnected && (
+              <ClientChangeReview
+                summaryId="intake-review-changes"
+                expanded={intakeDisclosure === "changes"}
+                onExpand={() => toggleSection("changes")}
+                hideWhenEmpty={!selectedProject?.openChangeRequests}
+                key={changesProjectId}
+                lang={lang}
+                projectId={changesProjectId}
+                supabaseClient={getSupabaseBrowserClient()}
+                onChanged={() => loadPrequoteWorkspace({ background: true })}
+              />
+            )}
+            {sectionButton(
+              "approval",
+              label("订单审批", "Order approval"),
+              isIntakeApproved
+                ? label("已批准 · 审核记录", "Approved · Review record")
+                : label("批准决定与内部备注", "Decision and internal note")
+            )}
+            <div
+              id="intake-panel-approval"
+              hidden={intakeDisclosure !== "approval"}
+              className="intake-next-disclosure-panel intake-next-approval-panel"
+            >
+              {approvalRows.length
+                ? renderAdminMiniTable(["Approval", "Status", "Reviewer", "Date"], approvalRows)
+                : null}
+              <label>
+                <span>Internal review note</span>
+                <textarea
+                  value={reviewNote === draft?.reviewNotes ? adminText(reviewNote, lang) : reviewNote}
+                  onChange={(event) => setReviewNote(event.target.value)}
+                  disabled={intakeApprovalSaving || isIntakeApproved || !canApprove}
+                  placeholder="Note item identity, quantity, material, dimensions, tolerance or RFQ readiness..."
+                />
+              </label>
+
+              {!isIntakeApproved &&
+                (canApprove ? (
+                  <button
+                    type="button"
+                    className="intake-next-primary"
+                    disabled={working}
+                    onClick={handleApproveIntakeReview}
+                  >
+                    {working ? label("正在保存…", "Saving…") : label("确认批准订单", "Confirm order approval")}
+                  </button>
+                ) : (
+                  <div>
+                    <p>{guidance}</p>
+                    <button type="button" className="evidence-secondary" disabled={working} onClick={act}>
+                      {actionText}
+                    </button>
+                  </div>
+                ))}
+            </div>
+            {sectionButton(
+              "progress",
+              label("订单进度", "Order progress"),
+              label(
+                `当前阶段 · ${adminText(intakeStages[intakeProgressIndex].label, lang)}`,
+                `Current stage · ${intakeStages[intakeProgressIndex].label}`
+              )
+            )}
+            <div
+              id="intake-panel-progress"
+              hidden={intakeDisclosure !== "progress"}
+              className="intake-next-disclosure-panel"
+            >
+              <div className="intake-next-stage-track">
+                {intakeStages.map((stage, index) => (
+                  <div
+                    className={
+                      index < intakeProgressIndex ? "complete" : index === intakeProgressIndex ? "current" : "upcoming"
+                    }
+                    key={stage.code}
+                  >
+                    <span className="intake-next-stage-line"></span>
+                    <small>{stage.code}</small>
+                    <strong>{stage.label}</strong>
+                    <p>{stage.detail}</p>
+                  </div>
                 ))}
               </div>
-            </div>
 
-            {filteredIntakeItems.length ? (
-              <div className="intake-next-items-table">
-                <div className="intake-next-items-labels" aria-hidden="true">
-                  <span>Item</span>
-                  <span>Qty</span>
-                  <span>Specification</span>
-                  <span>Drawing</span>
-                  <span>Decision</span>
-                </div>
-                {filteredIntakeItems.map((record) => {
-                  const { item, index, drawing, drawingUrl, actionCount } = record;
-                  const itemImageUrl = item.imageUrl || item.image_url || "";
-                  const itemName = itemDisplayName(item, index);
-                  const itemCode =
-                    item.sku || item.skuCode || item.itemNo || item.id || `ITEM ${String(index + 1).padStart(2, "0")}`;
-                  const material = itemDisplayMaterial(item);
-                  const dimensions =
-                    item.dimensionsText ||
-                    item.dimensions_text ||
-                    formatDimensionPayload(item.dimensions || {}) ||
-                    "Dimensions pending";
-                  return (
-                    <article className={`intake-next-item-row ${actionCount ? "needs-action" : ""}`} key={record.key}>
-                      <div className="intake-next-item-identity">
-                        <div className="intake-next-item-thumb">
-                          {itemImageUrl || item.thumbnailRef ? (
-                            <PortalImage src={itemImageUrl} reference={item.thumbnailRef} alt="" />
-                          ) : drawingUrl ? (
-                            <PortalImage src={drawingUrl} reference={item.technicalDrawing?.thumbnailRef} alt="" />
-                          ) : (
-                            <span>{String(index + 1).padStart(2, "0")}</span>
-                          )}
-                        </div>
-                        <div>
-                          <strong>{itemName}</strong>
-                          <small translate="no">{itemCode}</small>
-                        </div>
-                      </div>
-                      <div className="intake-next-item-qty" data-label="Qty">
-                        {item.qtyDisplay || item.qty || item.quantity || "—"}
-                      </div>
-                      <div className="intake-next-item-spec" data-label="Specification">
-                        <strong>{material}</strong>
-                        <small>{dimensions}</small>
-                      </div>
-                      <div className="intake-next-item-drawing" data-label="Drawing">
-                        {drawingUrl ? (
-                          <a
-                            href={drawingUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            title={lang === "Cn" ? `打开「${itemName}」的图纸` : `Open ${itemName} drawing`}
-                          >
-                            <PortalImage
-                              src={drawingUrl}
-                              reference={item.technicalDrawing?.thumbnailRef}
-                              alt={lang === "Cn" ? `${itemName}图纸` : `${itemName} drawing`}
-                            />
-                          </a>
-                        ) : (
-                          <span className="intake-next-drawing-placeholder">
-                            <i className="fa-regular fa-image" aria-hidden="true"></i>
-                          </span>
-                        )}
-                        <small>
-                          {isManufacturingDrawing(drawing)
-                            ? "Supplier approved"
-                            : isAiConceptDrawing(drawing)
-                              ? "Concept"
-                              : drawing.status === "generating"
-                                ? "Generating"
-                                : "Pending"}
-                        </small>
-                      </div>
-                      <div className="intake-next-item-decision" data-label="Decision">
-                        <button
-                          type="button"
-                          className={actionCount ? "action" : "review"}
-                          onClick={() => setIntakeDetailKey(record.key)}
-                        >
-                          {actionCount ? `Need action · ${actionCount}` : "View details"}
-                          <i className="fa-solid fa-chevron-right" aria-hidden="true"></i>
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="intake-next-filter-empty">No line items match this filter.</div>
-            )}
-          </section>
-
-          <section className="intake-next-disclosures" aria-label="Secondary project information">
-            <button
-              type="button"
-              id="intake-review-source"
-              className={intakeDisclosure === "source" ? "active" : ""}
-              onClick={() => setIntakeDisclosure((current) => (current === "source" ? "" : "source"))}
-              aria-expanded={intakeDisclosure === "source"}
-            >
-              <span>
-                <strong>Source order & documents</strong>
-                <small>
-                  {`${referenceAssets.length} attached reference${referenceAssets.length === 1 ? "" : "s"}`}
-                </small>
-              </span>
-              <i className="fa-solid fa-chevron-down" aria-hidden="true"></i>
-            </button>
-            {intakeDisclosure === "source" && (
-              <div className="intake-next-disclosure-panel intake-next-source-panel">
-                <div className="intake-next-source-summary">
-                  <div>
-                    <span>Client</span>
-                    <strong>{currentClientName}</strong>
-                  </div>
-                  <div>
-                    <span>Destination</span>
-                    <strong>{currentDestination}</strong>
-                  </div>
-                  <div>
-                    <span>Target delivery</span>
-                    <strong>{draft?.desiredDeliveryDate || draft?.deliveryWindow || "Pending"}</strong>
-                  </div>
-                  <div>
-                    <span>Submitted</span>
-                    <strong>{formatAdminDate(draft?.createdAt || selectedJob?.created_at || order.createdDate)}</strong>
-                  </div>
-                </div>
-                <div className="intake-next-document-list">
-                  {referenceAssets.length ? (
-                    referenceAssets.map((asset) => (
-                      <div key={asset.id}>
-                        <span>
-                          {String(asset.type || "FILE")
-                            .toUpperCase()
-                            .slice(0, 12)}
-                        </span>
-                        <IntakeSourceFilename asset={asset} client={downloadClient} lang={lang} />
-                      </div>
-                    ))
-                  ) : (
-                    <p>No source file is attached to this intake yet.</p>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <button
-              type="button"
-              className={intakeDisclosure === "drawings" ? "active" : ""}
-              onClick={() => setIntakeDisclosure((current) => (current === "drawings" ? "" : "drawings"))}
-              aria-expanded={intakeDisclosure === "drawings"}
-            >
-              <span>
-                <strong>BOM & concept references</strong>
-                <small>
-                  {`${conceptDrawingCount} concept view${conceptDrawingCount === 1 ? "" : "s"} · not for manufacture`}
-                </small>
-              </span>
-              <i className="fa-solid fa-chevron-down" aria-hidden="true"></i>
-            </button>
-            {intakeDisclosure === "drawings" && (
-              <div className="intake-next-disclosure-panel intake-next-drawing-grid">
-                {enrichedIntakeItems.map((record) => {
-                  const itemName = itemDisplayName(record.item, record.index);
-                  return (
-                    <button type="button" key={record.key} onClick={() => setIntakeDetailKey(record.key)}>
-                      <span>
-                        {record.drawingUrl ? (
-                          <PortalImage
-                            src={record.drawingUrl}
-                            reference={record.item.technicalDrawing?.thumbnailRef}
-                            alt=""
-                          />
-                        ) : (
-                          <i className="fa-regular fa-image" aria-hidden="true"></i>
-                        )}
-                      </span>
-                      <strong>{itemName}</strong>
-                      <small>
-                        {isManufacturingDrawing(record.drawing)
-                          ? "Supplier drawing · approved"
-                          : isAiConceptDrawing(record.drawing)
-                            ? "Concept · reference only"
-                            : "Drawing pending"}
-                      </small>
+              <details className="intake-stage-settings">
+                <summary>{label("手动设置项目阶段", "Set project stage manually")}</summary>
+                <div className="admin-stage-chip-row">
+                  {intakeStages.map((stage, i) => (
+                    <button
+                      type="button"
+                      key={stage.code}
+                      className="admin-stage-chip"
+                      onClick={() => handleStageChange(i)}
+                    >
+                      {stage.code} · {stage.label}
                     </button>
-                  );
-                })}
-              </div>
-            )}
-
-            <button
-              type="button"
-              id="intake-review-approval"
-              className={intakeDisclosure === "approval" ? "active" : ""}
-              onClick={() => setIntakeDisclosure((current) => (current === "approval" ? "" : "approval"))}
-              aria-expanded={intakeDisclosure === "approval"}
-            >
-              <span>
-                <strong>Approval & review note</strong>
-                <small>{isIntakeApproved ? "Approved" : "Cho review pending"}</small>
-              </span>
-              <i className="fa-solid fa-chevron-down" aria-hidden="true"></i>
-            </button>
-            {intakeDisclosure === "approval" && (
-              <div className="intake-next-disclosure-panel intake-next-approval-panel">
-                {approvalRows.length
-                  ? renderAdminMiniTable(["Approval", "Status", "Reviewer", "Date"], approvalRows)
-                  : null}
-                <label>
-                  <span>Internal review note</span>
-                  <textarea
-                    value={reviewNote === draft?.reviewNotes ? adminText(reviewNote, lang) : reviewNote}
-                    onChange={(event) => setReviewNote(event.target.value)}
-                    disabled={intakeApprovalSaving}
-                    placeholder="Note item identity, quantity, material, dimensions, tolerance or RFQ readiness..."
-                  />
-                </label>
-                <div>
-                  {(approvalBlockerCount > 0 || hasQuestionTask) && !isIntakeApproved && (
-                    <small className="intake-next-approval-guidance" role="status">
-                      {hasQuestionTask || hasMissingInfo
-                        ? lang === "Cn"
-                          ? "请先完成订单问题，再继续审批。"
-                          : "Complete the order questions before approving."
-                        : `Required before approval: ${approvalBlockerCopy}.`}
-                    </small>
-                  )}
-
-                  <button
-                    type="button"
-                    className={`btn-premium ${approvalBlockerCount > 0 ? "intake-next-approval-blocked" : ""}`}
-                    onClick={handleApprovalAttempt}
-                    disabled={intakeApprovalSaving || (isIntakeApproved && Boolean(draft?.projectId))}
-                    title={!hasQuestionTask && approvalBlockerCount > 0 ? `Complete ${approvalBlockerCopy} first.` : ""}
-                  >
-                    {intakeApprovalSaving
-                      ? "Saving approval..."
-                      : isIntakeApproved
-                        ? "Approved"
-                        : hasQuestionTask || hasMissingInfo
-                          ? lang === "Cn"
-                            ? "打开订单问题"
-                            : "Open order questions"
-                          : approvalBlockerCount > 0
-                            ? `Review ${approvalBlockerCount} action${approvalBlockerCount === 1 ? "" : "s"}`
-                            : "Approve checked package"}
-                  </button>
+                  ))}
                 </div>
-              </div>
-            )}
-          </section>
-
-          {(intakeBomDraftMessage || prequoteNotice) && (
-            <div className="intake-next-notice" role="status">
-              {intakeBomDraftMessage || prequoteNotice}
+              </details>
             </div>
-          )}
+          </section>
 
           {selectedIntakeItem &&
             createAdminPortal(
@@ -10068,15 +10237,17 @@ function App() {
   const getAdminPortfolioStage = (job = {}) => {
     const projectId = job.projectId || job.project_id || null;
     const relatedRfqBatches = adminRfqBatches.filter(
-      (batch) => batch.project_id === projectId || batch.intake_job_id === job.id
+      (batch) => (projectId && batch.project_id === projectId) || batch.intake_job_id === job.id
     );
     const relatedBatchIds = new Set(relatedRfqBatches.map((batch) => batch.id));
     const relatedQuotes = adminSupplierQuotes.filter(
       (quote) =>
-        quote.project_id === projectId || relatedBatchIds.has(quote.rfq_batch_id) || relatedBatchIds.has(quote.rfq_id)
+        (projectId && quote.project_id === projectId) ||
+        relatedBatchIds.has(quote.rfq_batch_id) ||
+        relatedBatchIds.has(quote.rfq_id)
     );
     const eventStages = adminWorkflowEvents
-      .filter((event) => event.project_id === projectId || event.intake_job_id === job.id)
+      .filter((event) => (projectId && event.project_id === projectId) || event.intake_job_id === job.id)
       .map((event) => {
         const match = String(event.stage_id || event.to_stage || event.stage || "").match(/(\d{1,2})/);
         return match ? Number(match[1]) : 0;
@@ -10085,7 +10256,8 @@ function App() {
     let inferredStage = 1;
     if (job.items?.length) inferredStage = 3;
     if (job.reviewStatus === "revision_requested") inferredStage = 2;
-    if (["approved", "rfq_ready"].includes(job.reviewStatus)) inferredStage = 6;
+    if (job.reviewStatus === "approved") inferredStage = 5;
+    if (job.reviewStatus === "rfq_ready") inferredStage = 6;
     if (relatedRfqBatches.length || ["draft", "sent"].includes(job.rfqStatus)) inferredStage = 6;
     if (relatedQuotes.length) inferredStage = 7;
 
@@ -10110,6 +10282,11 @@ function App() {
 
   const openAdminProjectWorkspace = (job) => {
     const stage = getAdminPortfolioStage(job);
+    setIntakeDisclosure("");
+    setIntakeItemFilter("all");
+    setIntakeDetailKey("");
+    setReplyReviewJobId(null);
+    setIntakeFlowMenuOpen(false);
     setSelectedReviewJobId(job.id);
     setActiveAdminFlow(getAdminPortfolioFlow(stage));
     setCurrentStageIndex(stage - 1);
@@ -10723,6 +10900,7 @@ function App() {
   const selectAdminFlow = (flowId) => {
     const flow = adminProgressFlows.find((entry) => entry.id === flowId);
     if (!flow) return;
+    setIntakeFlowMenuOpen(false);
     setActiveAdminFlow(flowId);
     setCurrentStageIndex(flow.stageIndexes[0]);
     document.querySelector(".crafton-backoffice .main-content")?.scrollTo({ top: 0, behavior: "auto" });
@@ -10732,9 +10910,18 @@ function App() {
     const flowStageIndexes = activeAdminFlowConfig.stageIndexes;
     const flowTitle = lang === "Cn" ? activeAdminFlowConfig.titleCn : activeAdminFlowConfig.titleEn;
     const flowDesc = lang === "Cn" ? activeAdminFlowConfig.descCn : activeAdminFlowConfig.descEn;
-    const activeAdminProject = getActiveAdminProject();
+    const intakeContext = activeAdminFlow === "intake" ? getAdminDraftContext() : null;
+    const activeAdminProject = intakeContext
+      ? intakeContext.draft?.projectId
+        ? buildOrderFromReviewDraft(intakeContext.draft)
+        : order
+      : getActiveAdminProject();
+    const consolidatedIntake =
+      activeAdminFlow === "intake" &&
+      (!dbConnected || (supabaseAuthReady && adminAccessStatus === "ready")) &&
+      Boolean(intakeContext?.draft || (!dbConnected && order.orderId));
     const flowWorkspaces = {
-      intake: renderIntakeFlowWorkspace,
+      intake: () => renderIntakeFlowWorkspace(intakeContext),
       sourcing: () => (
         <AdminWorkflowWorkspace
           flow="sourcing"
@@ -10794,35 +10981,39 @@ function App() {
     return (
       <AdminLocalized lang={lang}>
         <div className="admin-status-board">
-          <div className="admin-board-heading">
-            <div>
-              <span className="logo-badge">{lang === "Cn" ? "运营工作区" : "Operations Workspace"}</span>
-              <h3>{flowTitle}</h3>
-              <p>{flowDesc}</p>
-            </div>
-            <div className="admin-stage-chip-row" aria-label="Stage shortcuts">
-              {flowStageIndexes.map((stageIndex) => {
-                const stage = stages[stageIndex];
-                return (
-                  <button
-                    key={stage.id}
-                    type="button"
-                    className={`admin-stage-chip ${currentStage.id === stage.id ? "active" : ""}`}
-                    onClick={() => handleStageChange(stageIndex)}
-                  >
-                    {stage.id}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          {!consolidatedIntake && (
+            <>
+              <div className="admin-board-heading">
+                <div>
+                  <span className="logo-badge">{lang === "Cn" ? "运营工作区" : "Operations Workspace"}</span>
+                  <h3>{flowTitle}</h3>
+                  <p>{flowDesc}</p>
+                </div>
+                <div className="admin-stage-chip-row" aria-label="Stage shortcuts">
+                  {flowStageIndexes.map((stageIndex) => {
+                    const stage = stages[stageIndex];
+                    return (
+                      <button
+                        key={stage.id}
+                        type="button"
+                        className={`admin-stage-chip ${currentStage.id === stage.id ? "active" : ""}`}
+                        onClick={() => handleStageChange(stageIndex)}
+                      >
+                        {stage.id}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
-          <ClientChangeReview
-            lang={lang}
-            projectId={activeAdminProject?.id}
-            supabaseClient={getSupabaseBrowserClient()}
-            onChanged={() => loadPrequoteWorkspace({ background: true })}
-          />
+              <ClientChangeReview
+                lang={lang}
+                projectId={activeAdminProject?.id}
+                supabaseClient={getSupabaseBrowserClient()}
+                onChanged={() => loadPrequoteWorkspace({ background: true })}
+              />
+            </>
+          )}
           {renderFlowWorkspace()}
         </div>
       </AdminLocalized>
@@ -17894,9 +18085,22 @@ function App() {
         <div className={`crafton-backoffice dashboard-grid animate-fade-in admin-${adminWorkspaceMode}-mode`}>
           {/* Sidebar Left: Order progress controller */}
           {adminWorkspaceMode === "project" && (
-            <div className="sidebar">
+            <div className={activeAdminFlow === "intake" ? "sidebar intake-flow-menu" : "sidebar"}>
               <h3 className="sidebar-title">{lang === "Cn" ? "项目流程菜单" : "Project Workflow"}</h3>
-              <div className="admin-progress-menu">
+              {activeAdminFlow === "intake" && (
+                <button
+                  type="button"
+                  className="intake-mobile-flow-toggle"
+                  aria-controls="project-flow-menu"
+                  aria-expanded={intakeFlowMenuOpen}
+                  onClick={() => setIntakeFlowMenuOpen((open) => !open)}
+                >
+                  <span>{lang === "Cn" ? "切换项目流程" : "Switch workflow"}</span>
+                  <strong>{lang === "Cn" ? activeAdminFlowConfig.titleCn : activeAdminFlowConfig.titleEn}</strong>
+                  <i aria-hidden="true" className="fa-solid fa-chevron-down" />
+                </button>
+              )}
+              <div id="project-flow-menu" className="admin-progress-menu">
                 {adminProgressFlows.map((flow, flowIndex) => {
                   const isActive = activeAdminFlow === flow.id;
                   const firstStage = stages[flow.stageIndexes[0]];
@@ -17938,15 +18142,23 @@ function App() {
               renderAdminPortfolioOverview()
             ) : (
               <>
-                <div className="admin-project-workspace-nav">
+                <div
+                  className={
+                    activeAdminFlow === "intake"
+                      ? "admin-project-workspace-nav intake-nav"
+                      : "admin-project-workspace-nav"
+                  }
+                >
                   <button type="button" onClick={() => setAdminWorkspaceMode("overview")}>
                     <span aria-hidden="true">&larr;</span>
                     {lang === "Cn" ? "返回全部客户项目" : "Back to all client projects"}
                   </button>
-                  <div className="admin-project-workspace-project">
-                    <span>{lang === "Cn" ? "当前项目工作区" : "Current project workspace"}</span>
-                    <strong>{reviewDraft?.projectName || getActiveAdminProject()?.orderId || "-"}</strong>
-                  </div>
+                  {activeAdminFlow !== "intake" && (
+                    <div className="admin-project-workspace-project">
+                      <span>{lang === "Cn" ? "当前项目工作区" : "Current project workspace"}</span>
+                      <strong>{reviewDraft?.projectName || getActiveAdminProject()?.orderId || "-"}</strong>
+                    </div>
+                  )}
                   <section className="admin-project-workspace-actions">
                     {getActiveAdminLifecycleTarget() &&
                       renderAdminProjectLifecycleMenu(getActiveAdminLifecycleTarget(), "workspace")}

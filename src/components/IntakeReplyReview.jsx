@@ -21,10 +21,11 @@ export default function IntakeReplyReview({
   lang,
   triggerRef,
   onClose,
-  onNavigate,
+  onContinue,
+  continueLabel,
+  continueHint,
   onSave,
   downloadClient,
-  hasHeldRows,
   initialItem
 }) {
   const cn = lang === "Cn";
@@ -82,7 +83,8 @@ export default function IntakeReplyReview({
             ? t("已确认这条回复。", "Answer confirmed.")
             : t("已放回待提问清单。", "Question queued for follow-up.")
       );
-      setChecked([]);
+      if (action.type === "follow_up") setChecked((previous) => [...new Set([...previous, action.row.key])]);
+      if (action.type === "send") setChecked([]);
       setFollowUpNotes({});
       setCustom("");
       setComposing(false);
@@ -173,18 +175,26 @@ export default function IntakeReplyReview({
           "对照原件逐条确认。答案不完整时，选择「需要追问」。",
           "Check each answer against the source. Choose “Follow up” if more detail is needed."
         ),
-        internal: t(
-          "客户问题已整理。请核对来源资料，再继续处理订单。",
-          "The client questions are organized. Check the source before continuing the order."
-        ),
+        internal:
+          continueHint ||
+          t(
+            "客户问题已整理。请核对来源资料，再继续处理订单。",
+            "The client questions are organized. Check the source before continuing the order."
+          ),
         done: view.approved
           ? t("订单已审批，问题记录可供查阅。", "The order is approved. Its question history is available below.")
-          : t("本轮问题已处理，可以继续订单审核。", "This round is complete. Continue to the order review.")
+          : continueHint || t("本轮问题已处理。", "This round is complete.")
       }[stage];
   return (
     <IntakeReportDialog
       title={t("订单问题", "Order questions")}
-      statusText={view.approved ? t("已审批 · 只读", "Approved · Read only") : t("订单跟进", "Order follow-up")}
+      statusText={
+        view.approved
+          ? t("已审批 · 只读", "Approved · Read only")
+          : stage === "waiting" || stage === "processing"
+            ? t("进度 · 只读", "Progress · Read only")
+            : ""
+      }
       readOnly={false}
       lang={lang}
       onClose={onClose}
@@ -293,23 +303,8 @@ export default function IntakeReplyReview({
       )}
       {!isDraft && (stage === "done" || stage === "internal") && !view.approved && (
         <div className="evidence-actions">
-          <button
-            className="evidence-primary"
-            onClick={() =>
-              onNavigate(
-                stage === "internal" && hasHeldRows
-                  ? "rows"
-                  : stage === "internal" && file?.storage_path && downloadClient
-                    ? "source"
-                    : "approval"
-              )
-            }
-          >
-            {stage === "internal" && hasHeldRows
-              ? t("核对来源行", "Review source rows")
-              : stage === "internal" && file?.storage_path && downloadClient
-                ? t("查看订单附件", "View order files")
-                : t("前往订单审核", "Open order review")}
+          <button className="evidence-primary" onClick={onContinue}>
+            {continueLabel}
             <ArrowRight size={16} />
           </button>
           <button className="evidence-secondary" onClick={() => setComposing(true)}>
