@@ -4,6 +4,7 @@ import IntakeReportDialog from "./IntakeReportDialog";
 import IntakeSourceFilename from "./IntakeSourceFilename";
 import { intakeReviewText } from "../adminI18n";
 import { questionKey } from "../intakeReplyReview.mjs";
+import { screenClientQuestions } from "../../shared/intakeQuestionCheck.mjs";
 
 export const stageCopy = {
   ask: ["管理员提出问题", "Prepare questions"],
@@ -36,6 +37,7 @@ export default function IntakeReplyReview({
   const [checked, setChecked] = useState([]);
   const [custom, setCustom] = useState("");
   const [followUpNotes, setFollowUpNotes] = useState({});
+  const [sourceCheckKey, setSourceCheckKey] = useState("");
   const [composing, setComposing] = useState(Boolean(initialItem));
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -55,10 +57,29 @@ export default function IntakeReplyReview({
     .filter((r) => checked.includes(r.key))
     .map((r) => ({ ...r, follow_up_note: followUpNotes[r.key] || "" }));
   const customRow = { question: custom.trim(), scope: "project" };
-  const payload =
+  const selected =
     customRow.question && !chosen.some((r) => questionKey(r) === questionKey(customRow))
       ? [...chosen, customRow]
       : chosen;
+  const checkedPacket = screenClientQuestions(
+    job,
+    selected,
+    sources.map((s) => s.job)
+  );
+  const payload = checkedPacket.eligible;
+  const packetKey = JSON.stringify([job.id, job.updated_at, payload.map((r) => [questionKey(r), r.follow_up_note])]);
+  const requiresCheck = payload.some((r) => r.needsSourceCheck);
+  const sourceChecked = requiresCheck && sourceCheckKey === packetKey;
+  const excludedLabels = {
+    waiting: t("同一项目已发出，等待回复", "Already sent for this project"),
+    answered: t("已有客户回复", "Already answered"),
+    known: t("订单已记录", "Already on the order"),
+    duplicate: t("重复问题", "Duplicate"),
+    source: t("原件已可确认", "Verified from source"),
+    internal: t("管理员核对", "Internal check"),
+    factory: t("工厂确认", "Factory decision"),
+    later: t("详细地址留到物流安排", "Full address deferred to logistics")
+  };
   const group = (title, content, count, open) => (
     <details className="evidence-group" open={open}>
       <summary>
@@ -85,6 +106,7 @@ export default function IntakeReplyReview({
       );
       if (action.type === "follow_up") setChecked((previous) => [...new Set([...previous, action.row.key])]);
       if (action.type === "send") setChecked([]);
+      setSourceCheckKey("");
       setFollowUpNotes({});
       setCustom("");
       setComposing(false);
@@ -97,7 +119,12 @@ export default function IntakeReplyReview({
                 "这项属于内部核对，请写下需要客户确认的具体问题。",
                 "This is an internal check. Enter the detail the client needs to confirm."
               )
-            : t("未能保存，请重试。", "Could not save. Please try again.")
+            : err.message === "empty" || err.message === "source_check"
+              ? t(
+                  "请按最新核对结果选择仍需客户决定的问题。",
+                  "Check the latest evidence and select the remaining client decisions."
+                )
+              : t("未能保存，请重试。", "Could not save. Please try again.")
       );
     } finally {
       saving.current = false;
@@ -252,11 +279,30 @@ export default function IntakeReplyReview({
               placeholder={t("写下需要客户确认的具体内容", "What do you need the client to confirm?")}
             />
           </label>
+          {checkedPacket.excluded.length > 0 && (
+            <small role="status">
+              {t("已从发送清单排除", "Excluded from this request")} ·{" "}
+              {checkedPacket.excluded.map((r) => excludedLabels[r.reason]).join("、")}
+            </small>
+          )}
+          {requiresCheck && (
+            <label>
+              <input
+                type="checkbox"
+                checked={sourceChecked}
+                onChange={(e) => setSourceCheckKey(e.target.checked ? packetKey : "")}
+              />
+              {t(
+                "已核对原件，所选问题仍需客户决定",
+                "I checked the source files. These decisions still need the client."
+              )}
+            </label>
+          )}
           <button
             type="button"
             className="order-question-primary"
-            disabled={busy || !payload.length}
-            onClick={() => save({ type: "send", rows: payload })}
+            disabled={busy || !payload.length || (requiresCheck && !sourceChecked)}
+            onClick={() => save({ type: "send", rows: payload, sourceChecked })}
           >
             {busy ? t("正在保存…", "Saving…") : t("发送给客户", "Send to client")}
             {payload.length > 0 && ` (${payload.length})`}
@@ -318,6 +364,18 @@ export default function IntakeReplyReview({
         </p>
       )}
       <div className="evidence-groups reply-review-details">
+        {view.excluded.length > 0 &&
+          group(
+            t("发送前已排除 · 只读", "Excluded before sending · Read only"),
+            <ul>
+              {view.excluded.map((r, i) => (
+                <li key={i}>
+                  {display(r.question)} · {excludedLabels[r.reason]}
+                </li>
+              ))}
+            </ul>,
+            view.excluded.length
+          )}
         {sent.length > 0 &&
           group(
             t("已发给客户的问题", "Questions sent to the client"),

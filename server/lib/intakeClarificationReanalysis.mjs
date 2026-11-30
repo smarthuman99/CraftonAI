@@ -1,4 +1,5 @@
 import { extractIntakeSource, getIntakeSourceKind } from "./intakeSourceReader.mjs";
+import { screenClientQuestions } from "../../shared/intakeQuestionCheck.mjs";
 
 const MODEL_TIMEOUT_MS = Math.max(10_000, Number(process.env.INTAKE_REANALYSIS_TIMEOUT_MS || 120_000));
 const MODEL_MAX_TOKENS = Math.max(6_000, Number(process.env.INTAKE_REANALYSIS_MAX_TOKENS || 8_000));
@@ -229,7 +230,18 @@ export function applyClarificationAnalysis({
   const deterministicQuestions = validateUpdatedDraft({ ...original, project: nextProject, items: nextItems });
   const remainingQuestions = uniqueStrings([...remainingOriginal, ...modelRemaining, ...deterministicQuestions]);
   const remainingQuestionKeys = new Set(remainingQuestions.map(normalizeText));
-  const remainingRequestItems = request.items.filter((item) => remainingQuestionKeys.has(normalizeText(item.question)));
+  const checked = screenClientQuestions(
+    {
+      result_json: {
+        ...original,
+        project: nextProject,
+        items: nextItems,
+        clarification_history: [...(original.clarification_history || []), { answers: answeredQuestions }]
+      }
+    },
+    request.items.filter((item) => remainingQuestionKeys.has(normalizeText(item.question)))
+  );
+  const remainingRequestItems = checked.eligible.filter((row) => !row.needsSourceCheck);
   const evidenceBlocked =
     original.review_routing?.route === "internal_review" ||
     original.evidence_gate?.final?.status === "internal_review_required";
@@ -340,7 +352,7 @@ export function validateUpdatedDraft(result = {}) {
   if (!meaningful(project.destination) && !meaningful(project.delivery_address)) {
     questions.push("Please confirm the delivery destination and receiving address.");
   }
-  if (!meaningful(project.desired_delivery_date) && !meaningful(project.delivery_window)) {
+  if (!result.customer_delivery && !meaningful(project.desired_delivery_date) && !meaningful(project.delivery_window)) {
     questions.push("Please confirm the target delivery or installation date.");
   }
   if (!items.length) questions.push("Please confirm the furniture items and quantities required for this project.");

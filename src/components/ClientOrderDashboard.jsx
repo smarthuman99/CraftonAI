@@ -89,6 +89,7 @@ const getStageDetail = (job, lang) => {
 const isActionNeeded = (job) => job.reviewStatus === "revision_requested";
 
 const getActionQuestions = (job, lang) => {
+  if (job.clarificationRequest?.requires_admin_review) return job.activeQuestions || [];
   if ((job.activeQuestions || []).length) return job.activeQuestions;
   if ((job.questions || []).length) return job.questions;
   if (job.reviewStatus === "revision_requested") {
@@ -1912,13 +1913,7 @@ function ClientOrderDashboard({
       .flatMap((job) => {
         const status = getOrderStatus(job, lang);
         const questions = isActionNeeded(job)
-          ? (job.questions.length
-              ? job.questions
-              : [
-                  job.reviewNotes ||
-                    copy(lang, "请补充缺少的规格资料。", "Please provide the missing specification details.")
-                ]
-            ).map((question, index) => ({
+          ? getActionQuestions(job, lang).map((question, index) => ({
               id: `${job.id}-question-${index}`,
               job,
               title: question,

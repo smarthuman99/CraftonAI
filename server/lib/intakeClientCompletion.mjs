@@ -1,3 +1,5 @@
+import { questionOwner, screenClientQuestions } from "../../shared/intakeQuestionCheck.mjs";
+
 const CLIENT_COMPLETION_VERSION = 1;
 
 const clean = (value) =>
@@ -65,12 +67,18 @@ const resolveQuestionScope = (question, items = []) => {
 };
 
 const classifyQuestionOwner = (question) => {
-  if (INTERNAL_EXCEPTION_PATTERN.test(question)) return "admin_exception";
+  if (INTERNAL_EXCEPTION_PATTERN.test(question) || questionOwner(question) === "internal") return "admin_exception";
+  if (questionOwner(question) === "factory") return "crafton";
   if (CRAFTON_OWNED_PATTERN.test(question) && !/target budget/i.test(question)) return "crafton";
   return "client";
 };
 
-export function prepareInitialClientCompletion({ result = {}, jobId = "job", createdAt = new Date().toISOString() }) {
+export function prepareInitialClientCompletion({
+  result = {},
+  jobId = "job",
+  createdAt = new Date().toISOString(),
+  requireAdminSend = Boolean(result?.customer_delivery)
+}) {
   const normalizedResult = result && typeof result === "object" ? result : {};
   const items = Array.isArray(normalizedResult.items) ? normalizedResult.items : [];
   const evidenceBlocked =
@@ -100,22 +108,39 @@ export function prepareInitialClientCompletion({ result = {}, jobId = "job", cre
       status: "open"
     };
   });
-  const clientItems = issueRegistry.filter((issue) => issue.owner === "client");
+  const checked = screenClientQuestions(
+    { result_json: normalizedResult },
+    issueRegistry.filter((issue) => issue.owner === "client")
+  );
+  const needsReview = new Set(
+    [
+      ...checked.eligible.filter((row) => row.needsSourceCheck),
+      ...checked.excluded.filter((row) => row.reason === "internal")
+    ].map((row) => row.id)
+  );
+  const omitted = new Set(checked.excluded.filter((row) => row.reason !== "internal").map((row) => row.id));
+  for (const issue of issueRegistry) if (needsReview.has(issue.id)) issue.owner = "admin_exception";
+  const openIssues = issueRegistry.filter((issue) => !omitted.has(issue.id));
+  const clientDecisions = openIssues.filter((issue) => issue.owner === "client");
+  const clientItems = requireAdminSend ? [] : clientDecisions;
   const craftonTasks = issueRegistry.filter((issue) => issue.owner === "crafton");
   const adminExceptions = issueRegistry.filter((issue) => issue.owner === "admin_exception");
-  const readyForApproval = clientItems.length === 0 && adminExceptions.length === 0 && items.length > 0;
+  const readyForApproval = clientDecisions.length === 0 && adminExceptions.length === 0 && items.length > 0;
 
   return {
     result: {
       ...normalizedResult,
-      open_questions: questions,
-      issue_registry: issueRegistry,
+      questions: openIssues.map((issue) => issue.question),
+      open_questions: openIssues.map((issue) => issue.question),
+      issue_registry: openIssues,
       crafton_tasks: craftonTasks,
       admin_exceptions: adminExceptions,
+      ...(requireAdminSend && clientDecisions.length ? { clarification_open_items: clientDecisions } : {}),
       clarification_request: {
         id: requestId,
         version: CLIENT_COMPLETION_VERSION,
-        status: clientItems.length ? "sent" : "not_required",
+        status: requireAdminSend && clientDecisions.length ? "draft" : clientItems.length ? "sent" : "not_required",
+        ...(requireAdminSend && !readyForApproval ? { requires_admin_review: true } : {}),
         created_at: createdAt,
         questions: clientItems.map((item) => item.question),
         items: clientItems
@@ -162,7 +187,7 @@ export function prepareInitialClientCompletion({ result = {}, jobId = "job", cre
         ? "Intake check complete. Project draft is ready for Cho approval."
         : clientItems.length
           ? `Crafton found ${clientItems.length} client-owned detail(s) to complete.`
-          : `Crafton found ${adminExceptions.length} exception(s) for Cho review.`
+          : `Crafton has ${adminExceptions.length + clientDecisions.length} question(s) for internal review.`
     }
   };
 }

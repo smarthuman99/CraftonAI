@@ -44,6 +44,8 @@ import {
 } from "./intakeReplyReview.mjs";
 import { intakeNextStep, intakeBomSpec, bomSpecColumns, bomSignature } from "./intakeNextStep.mjs";
 import IntakeReplyReview from "./components/IntakeReplyReview";
+import { readCustomerDelivery, customerDeliveryLabel } from "../shared/intakeDelivery.mjs";
+import { screenClientQuestions } from "../shared/intakeQuestionCheck.mjs";
 const IntakeEvidenceReview = deferredWorkspace(() => import("./components/IntakeEvidenceReview"));
 const ClientFfeIntake = deferredWorkspace(() => import("./components/ClientFfeIntake"));
 import CraftonHomepage from "./components/CraftonHomepage";
@@ -413,26 +415,6 @@ const normalizeClarificationQuestions = (...sources) => {
 const isPendingIntakeValue = (value) =>
   /^(?:|to confirm|pending|unknown|n\/?a|待确认|待確認|未确认|未確認)$/i.test(String(value || "").trim());
 
-const buildClientClarificationQuestions = ({ draft = {}, order = {}, hasUploadedEvidence = false } = {}) => {
-  const items = Array.isArray(draft.items) ? draft.items : [];
-  const derived = [
-    draft.clientName || order.clientName ? "" : "Please confirm the customer or company name.",
-    draft.destination || draft.deliveryAddress || order.projectLocation
-      ? ""
-      : "Please confirm the delivery destination and full receiving address.",
-    items.length ? "" : "Please confirm the furniture items and quantities required for this project.",
-    draft.desiredDeliveryDate || draft.deliveryWindow ? "" : "Please confirm the target delivery or installation date.",
-    items.some((item) => !isPendingIntakeValue(item.dimensionsText || formatDimensionPayload(item.dimensions || {})))
-      ? ""
-      : "Please confirm the width, depth, and height required for each furniture item.",
-    hasUploadedEvidence || draft.sourceMode === "set_furniture"
-      ? ""
-      : "Please upload or confirm the furniture drawing, photo, or source file."
-  ].filter(Boolean);
-
-  return normalizeClarificationQuestions(draft.questions || [], derived).filter(isClientFacingClarification);
-};
-
 const buildClarificationRequest = ({ questions = [], scope = "project", item = null } = {}) => {
   const requestId = `CLR-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
   const normalized = normalizeClarificationQuestions(questions).filter(isClientFacingClarification);
@@ -455,6 +437,7 @@ const buildClarificationRequest = ({ questions = [], scope = "project", item = n
 
 const buildSpecificClarificationFallback = ({ job = {}, project = {}, result = {}, items = [] } = {}) => {
   if (
+    !result.customer_delivery &&
     !project.desired_delivery_date &&
     !result.desired_delivery_date &&
     !project.delivery_window &&
@@ -598,7 +581,15 @@ const normalizeReviewJob = (job = {}) => {
       )
     : normalizeClarificationQuestions(clarificationRequest.items, clarificationRequest.questions);
   const activeQuestions =
-    reviewStatus === "revision_requested" ? (requestedQuestions.length ? requestedQuestions : questions) : [];
+    reviewStatus !== "revision_requested"
+      ? []
+      : clarificationRequest.requires_admin_review
+        ? clarificationRequest.status === "sent"
+          ? requestedQuestions
+          : []
+        : requestedQuestions.length
+          ? requestedQuestions
+          : questions;
   const rfqDraft = safeJsonObject(job.rfq_draft_json, null);
   const intakeFile = getIntakeFileFromJob(job);
   const dimensionsText =
@@ -621,6 +612,7 @@ const normalizeReviewJob = (job = {}) => {
     deliveryAddress: project.delivery_address || result.delivery_address || "",
     desiredDeliveryDate: project.desired_delivery_date || result.desired_delivery_date || "",
     deliveryWindow: project.delivery_window || result.delivery_window || "",
+    customerDelivery: readCustomerDelivery(result.customer_delivery || {}),
     targetBudget: project.target_budget || result.target_budget || "",
     currency: project.currency || result.currency || "USD",
     quantityText: job.quantity_text || job.quantityText || "",
@@ -834,6 +826,7 @@ const mergeNormalizedProjectJobs = (jobs = [], preferredJobId = "", projectKey =
     clarificationHistory: reviewedJob?.clarificationHistory || [],
     desiredDeliveryDate: normalizedJobs.find((job) => job.desiredDeliveryDate)?.desiredDeliveryDate || "",
     deliveryWindow: normalizedJobs.find((job) => job.deliveryWindow)?.deliveryWindow || "",
+    customerDelivery: normalizedJobs.find((job) => job.customerDelivery)?.customerDelivery || null,
     targetBudget: normalizedJobs.find((job) => job.targetBudget)?.targetBudget || "",
     summaryEn: `${normalizedJobs.length} project order${normalizedJobs.length === 1 ? "" : "s"} merged into ${items.length} BOM line${items.length === 1 ? "" : "s"}.`
   };
@@ -1057,89 +1050,6 @@ const buildAiProjectOverviewFromJobs = (jobs = [], currentDraft = {}) => {
   };
 };
 
-const denormalizeReviewDraft = (draft) => ({
-  source_mode: draft.sourceMode || "",
-  project: {
-    name: draft.projectName || "Crafton Intake Project",
-    client_name: draft.clientName || "Portal Intake Client",
-    destination: draft.destination || "",
-    delivery_address: draft.deliveryAddress || "",
-    desired_delivery_date: draft.desiredDeliveryDate || "",
-    delivery_window: draft.deliveryWindow || "",
-    target_budget: draft.targetBudget || "",
-    currency: draft.currency || "USD"
-  },
-  items: (draft.items || []).map((item) => ({
-    id: item.id || "",
-    item_type_cn: item.typeCn || item.typeEn || "Custom item",
-    item_type_en: item.typeEn || "Custom item",
-    quantity: Number(item.qty || 0),
-    quantity_text: item.qtyDisplay || String(item.qty || ""),
-    dimensions: item.dimensions || null,
-    dimensions_text: item.dimensionsText || "",
-    tolerance: item.tolerance || "",
-    material_cn: item.materialCn || item.materialEn || "",
-    material_en: item.materialEn || "",
-    fabric_code: item.fabricCode || "",
-    finish: item.finish || "",
-    color: item.color || "",
-    hardware: item.hardware || "",
-    usage_location: item.usageLocation || "",
-    fire_standard: item.fireStandard || draft.fireStandard || "",
-    original_unit_price: Number(item.originalUnitPrice || item.unitPrice || 0),
-    unit_price: Number(item.unitPrice || item.originalUnitPrice || 0),
-    currency: item.currency || draft.currency || "USD",
-    image_url: item.imageUrl || "",
-    notes_cn: item.notesCn || item.notesEn || "",
-    notes_en: item.notesEn || ""
-  })),
-  questions: draft.questions || [],
-  dimensions: draft.dimensions || "",
-  tolerance: draft.tolerance || "",
-  fire_standard: draft.fireStandard || "",
-  packaging: draft.packaging || "",
-  site_access: draft.siteAccess || "",
-  summary_cn: "Cho reviewed the intake draft.",
-  summary_en: draft.summaryEn || "Cho reviewed the intake draft and prepared it for pre-quote handling.",
-  source_notes: draft.sourceNotes || ""
-});
-
-const mergeReviewDraftIntoResult = (job = {}, draft = {}) => {
-  const original = safeJsonObject(job.result_json, {});
-  const reviewed = denormalizeReviewDraft(draft);
-  const originalItems = Array.isArray(original.items) ? original.items : [];
-  const reviewedItems = Array.isArray(reviewed.items) ? reviewed.items : [];
-
-  return {
-    ...original,
-    ...reviewed,
-    project: { ...safeJsonObject(original.project, {}), ...safeJsonObject(reviewed.project, {}) },
-    items: reviewedItems.map((item, index) => {
-      const source =
-        originalItems.find(
-          (candidate) =>
-            (item.id && String(candidate.id || "") === String(item.id)) ||
-            (draft.items?.[index]?.sku &&
-              String(candidate.sku || candidate.sku_code || "") === String(draft.items[index].sku))
-        ) ||
-        originalItems[index] ||
-        {};
-      return {
-        ...source,
-        ...item,
-        id: source.id || item.id || "",
-        sku: source.sku || source.sku_code || draft.items?.[index]?.sku || "",
-        tracking_id: source.tracking_id || source.trackingId || draft.items?.[index]?.trackingId || "",
-        tracking_url: source.tracking_url || source.trackingUrl || draft.items?.[index]?.trackingUrl || "",
-        technical_drawing: source.technical_drawing || source.technicalDrawing || undefined,
-        image_storage_bucket: source.image_storage_bucket,
-        image_storage_path: source.image_storage_path,
-        image_storage_paths: source.image_storage_paths
-      };
-    })
-  };
-};
-
 const buildRfqDraft = (draft) => {
   const items = draft.items || [];
   const estimatedTotal = items.reduce((sum, item) => sum + Number(item.qty || 0) * Number(item.unitPrice || 0), 0);
@@ -1247,7 +1157,6 @@ function App() {
   const [reviewNote, setReviewNote] = useState("");
   const [prequoteNotice, setPrequoteNotice] = useState("");
   const [intakeApprovalSaving, setIntakeApprovalSaving] = useState(false);
-  const [clarificationRequestSaving, setClarificationRequestSaving] = useState(false);
   const [intakeBomDraftGenerated, setIntakeBomDraftGenerated] = useState(false);
   const [verifiedBom, setVerifiedBom] = useState(null);
   const [intakeBomDraftSaving, setIntakeBomDraftSaving] = useState(false);
@@ -1326,7 +1235,6 @@ function App() {
   const supportConversationIdRef = useRef(null);
   const intakeFileInputRef = useRef(null);
   const lastProfileSyncRef = useRef("");
-  const clarificationRequestSavingRef = useRef(false);
   const prequoteWorkspaceLoadRef = useRef(null);
   const prequoteWorkspaceLoadedRef = useRef(false);
   const trackingAuthPromptedRef = useRef(false);
@@ -2619,7 +2527,7 @@ function App() {
     ].join("\n");
   };
 
-  const handleIntakeFileSelect = async (e) => {
+  const handleIntakeFileSelect = async (e, { selectOnly = false, delivery } = {}) => {
     const file = e.target.files && e.target.files[0];
     setIntakeSelectedFile(file || null);
     setIntakeSelectedFileName(file?.name || "");
@@ -2641,6 +2549,7 @@ function App() {
     }
 
     setLiveIntakeWarning("");
+    if (selectOnly) return;
     setIntakeFileUploading(true);
     setIntakeUploadStatus(
       lang === "Cn" ? "\u6b63\u5728\u4fdd\u5b58\u6587\u4ef6\u5230 Supabase..." : "Saving file to Supabase..."
@@ -2650,28 +2559,32 @@ function App() {
     try {
       const fileRow = await uploadIntakeFileRecord({
         file,
-        fileType: "PORTAL_FORM",
+        fileType: delivery ? "FFE_SCHEDULE" : "PORTAL_FORM",
         onProgress: (percent) => {
           setIntakeUploadProgress(percent);
           setIntakeUploadStatus(
             lang === "Cn" ? `正在安全上传到 Supabase... ${percent}%` : `Uploading securely to Supabase... ${percent}%`
           );
         },
-        notes: [
-          intakeProjectName,
-          intakeDestination,
-          intakeQuantity,
-          intakeItemType,
-          formatDimensionPayload({
-            length: intakeLength,
-            width: intakeWidth,
-            height: intakeHeight,
-            unit: intakeDimensionUnit
-          }),
-          intakeDesiredDeliveryDate
-        ]
-          .filter(Boolean)
-          .join(" | ")
+        notes: delivery
+          ? [intakeProjectName, delivery.city, delivery.country, customerDeliveryLabel(delivery, false)]
+              .filter(Boolean)
+              .join(" | ")
+          : [
+              intakeProjectName,
+              intakeDestination,
+              intakeQuantity,
+              intakeItemType,
+              formatDimensionPayload({
+                length: intakeLength,
+                width: intakeWidth,
+                height: intakeHeight,
+                unit: intakeDimensionUnit
+              }),
+              intakeDesiredDeliveryDate
+            ]
+              .filter(Boolean)
+              .join(" | ")
       });
 
       if (fileRow?.id) {
@@ -2710,11 +2623,12 @@ function App() {
     }
 
     if (uploadedFileIdForAnalysis) {
-      await handleFfeScheduleAnalysis({ sourceFile: file, intakeFileId: uploadedFileIdForAnalysis });
+      await handleFfeScheduleAnalysis({ sourceFile: file, intakeFileId: uploadedFileIdForAnalysis, delivery });
     }
   };
 
   const handleFfeScheduleAnalysis = async (options = {}) => {
+    const delivery = readCustomerDelivery(options.delivery || {});
     const sourceFile = options?.sourceFile || intakeSelectedFile;
     const sourceIntakeFileId = options?.intakeFileId || intakeUploadedFileId;
     if (!sourceFile && !sourceIntakeFileId) {
@@ -2731,19 +2645,23 @@ function App() {
     try {
       const job = await createLiveIntakeJob({
         projectName: intakeProjectName.trim(),
-        destination: intakeDestination.trim(),
+        destination: delivery ? [delivery.city, delivery.country].join(", ") : intakeDestination.trim(),
         quantity: "",
         fileType: "FFE_SCHEDULE",
         textBrief: [
           "Source: customer FF&E schedule upload",
           intakeProjectName.trim() ? `Project hint: ${intakeProjectName.trim()}` : "",
-          intakeDestination.trim() ? `Destination hint: ${intakeDestination.trim()}` : "",
+          delivery
+            ? `Customer-confirmed destination: ${delivery.city}, ${delivery.country}. ${customerDeliveryLabel(delivery, false)}. Factory schedule is confirmed separately.`
+            : intakeDestination.trim()
+              ? `Destination hint: ${intakeDestination.trim()}`
+              : "",
           intakeAdditionalNotes.trim() ? `Client note: ${intakeAdditionalNotes.trim()}` : "",
           "Extract every furniture line, image reference, quantity, dimension, material, finish, use location, project name, delivery address, target date, and compliance requirement present in the source file. Keep missing facts as clarification questions."
         ]
           .filter(Boolean)
           .join("\n"),
-        structuredBrief: null,
+        structuredBrief: delivery ? { customer_delivery: delivery } : null,
         file: sourceIntakeFileId ? null : sourceFile,
         intakeFileId: sourceIntakeFileId
       });
@@ -6135,7 +6053,9 @@ function App() {
       );
       return;
     }
-    const blockingQuestions = normalizeClarificationQuestions(draft.questions).filter(isClientFacingClarification);
+    const blockingQuestions = projectJobs.flatMap(
+      (j) => screenClientQuestions(j, normalizeReviewJob(j).questions, projectJobs).eligible
+    );
     if (blockingQuestions.length > 0) {
       setPrequoteNotice(`Approval is blocked: ${blockingQuestions.length} client clarification(s) remain.`);
       return;
@@ -6211,72 +6131,14 @@ function App() {
     }
   };
 
-  const handleAskClientForRevision = async (requestOptions = {}) => {
-    if (clarificationRequestSavingRef.current) return;
-    const job = intakeReviewJobs.find((item) => item.id === selectedReviewJobId) || intakeReviewJobs[0];
-    if (!job || !reviewDraft) return;
-
-    const options = requestOptions?.preventDefault ? {} : requestOptions || {};
-    const resultJson = mergeReviewDraftIntoResult(job, reviewDraft);
-    const hasUploadedEvidence = Boolean(
-      reviewDraft.fileName ||
-      getIntakeFileFromJob(job) ||
-      reviewDraft.sourceMode === "set_furniture" ||
-      reviewDraft.items?.some((item) => item.imageUrl || item.technicalDrawing?.url)
-    );
-    const allOpenQuestions = buildClientClarificationQuestions({
-      draft: reviewDraft,
-      order,
-      hasUploadedEvidence
-    });
-    if (allOpenQuestions.length === 0) {
-      setPrequoteNotice("No client-facing clarification remains. Review the internal drawing and approval actions.");
-      return;
-    }
-    const scopedQuestions = normalizeClarificationQuestions(options.questions).filter(isClientFacingClarification);
-    const clarificationQuestions = scopedQuestions.length ? scopedQuestions : allOpenQuestions;
-    const clarificationRequest = buildClarificationRequest({
-      questions: clarificationQuestions,
-      scope: options.scope || "project",
-      item: options.item || null
-    });
-    resultJson.questions = allOpenQuestions;
-    resultJson.open_questions = allOpenQuestions;
-    resultJson.client_answers = {};
-    resultJson.clarification_request = clarificationRequest;
-    resultJson.clarification_workflow = {
-      version: 2,
-      status: "awaiting_client",
-      request_id: clarificationRequest.id,
-      sent_at: clarificationRequest.sent_at,
-      sent_question_count: clarificationQuestions.length,
-      open_question_count: allOpenQuestions.length,
-      bom_draft_ready: false
-    };
-    const updates = {
-      status: "needs_review",
-      step: "client_clarification_requested",
-      review_status: "revision_requested",
-      review_notes: clarificationQuestions[0],
-      client_answers: {},
-      result_json: resultJson
-    };
-
-    clarificationRequestSavingRef.current = true;
-    setClarificationRequestSaving(true);
-    try {
-      await persistIntakeJobUpdate(job, updates);
-      setPrequoteNotice(
-        `${clarificationQuestions.length} clarification question${clarificationQuestions.length === 1 ? "" : "s"} sent to the client portal.`
-      );
-      addLog("Cho", "Requested client clarification before RFQ.", "Requested client clarification before RFQ.");
-    } catch (err) {
-      console.error("Client clarification request failed:", err);
-      setPrequoteNotice(`Clarification request could not be saved: ${err.message || err}`);
-    } finally {
-      clarificationRequestSavingRef.current = false;
-      setClarificationRequestSaving(false);
-    }
+  const handleAskClientForRevision = (event) => {
+    const { selectedJob } = getAdminDraftContext();
+    if (!selectedJob) return;
+    replyReviewTriggerRef.current = event?.currentTarget;
+    setAdminWorkspaceMode("project");
+    selectAdminFlow("intake");
+    setQuestionItem("");
+    setReplyReviewJobId(selectedJob.id);
   };
 
   const handleRejectIntakeReview = async () => {
@@ -7407,10 +7269,7 @@ function App() {
                 const answers = clientAnswerDrafts[job.id] || normalized.clientAnswers || {};
                 const answerSubmitState = clientAnswerSubmitState[job.id] || {};
                 const isSubmittingAnswers = answerSubmitState.status === "submitting";
-                const questions =
-                  normalized.reviewStatus === "revision_requested" && normalized.questions.length === 0
-                    ? [normalized.reviewNotes || "Please provide the missing specification details."]
-                    : normalized.questions;
+                const questions = normalized.activeQuestions;
 
                 return (
                   <React.Fragment key={`${group.key}-${job.id}`}>
@@ -7795,15 +7654,24 @@ function App() {
         answers={(rawJob && clientAnswerDrafts[rawJob.id]) || extractedJob?.clientAnswers || {}}
         answerState={(rawJob && clientAnswerSubmitState[rawJob.id]) || {}}
         projectName={intakeProjectName}
-        destination={intakeDestination}
+        delivery={rawJob?.result_json?.customer_delivery}
         notes={intakeAdditionalNotes}
         fileInputRef={intakeFileInputRef}
-        onFileSelect={handleIntakeFileSelect}
-        onRetryUpload={() => handleIntakeFileSelect({ target: { files: [intakeSelectedFile] } })}
+        onFileSelect={(e) => handleIntakeFileSelect(e, { selectOnly: true })}
+        onUpload={(delivery) => {
+          if (!readCustomerDelivery(delivery)) return;
+          return intakeUploadedFileId
+            ? handleFfeScheduleAnalysis({ delivery })
+            : handleIntakeFileSelect({ target: { files: [intakeSelectedFile] } }, { delivery });
+        }}
         onProjectNameChange={setIntakeProjectName}
-        onDestinationChange={setIntakeDestination}
         onNotesChange={setIntakeAdditionalNotes}
-        onAnalyze={handleFfeScheduleAnalysis}
+        onAnalyze={() =>
+          handleFfeScheduleAnalysis({
+            intakeFileId: rawJob?.intake_file_id || intakeUploadedFileId,
+            delivery: rawJob?.result_json?.customer_delivery
+          })
+        }
         onAnswerChange={(questionIndex, value, savedAnswers) => {
           if (!rawJob) return;
           setClientAnswerDrafts((previous) => ({
@@ -8056,6 +7924,10 @@ function App() {
   const renderIntakeFlowWorkspace = (context = getAdminDraftContext()) => {
     const { jobs, selectedJob, selectedProject, projectJobs, draft, bomItems } = context;
     const label = (cn, en) => (lang === "Cn" ? cn : en);
+    const expectedTiming =
+      customerDeliveryLabel(draft?.customerDelivery, lang === "Cn") ||
+      draft?.desiredDeliveryDate ||
+      draft?.deliveryWindow;
     const clientGroups = buildClientGroupsFromJobs(jobs);
     const hasActiveIntake = Boolean(draft) || (!dbConnected && Boolean(order.orderId));
     const hasVerifiedAdminAccess = !dbConnected || (supabaseAuthReady && adminAccessStatus === "ready");
@@ -8201,7 +8073,11 @@ function App() {
             ? null
             : "Delivery destination is missing.",
           bomItems.length ? null : "Furniture item, quantity, or material rows are missing.",
-          draft?.desiredDeliveryDate || draft?.deliveryWindow ? null : "Desired delivery date is missing.",
+          draft?.desiredDeliveryDate ||
+          draft?.deliveryWindow ||
+          projectJobs.some((j) => j.result_json?.customer_delivery)
+            ? null
+            : "Desired delivery date is missing.",
           draft?.dimensions || bomItems.some((item) => item.dimensionsText)
             ? null
             : "Furniture dimensions are missing.",
@@ -8214,12 +8090,27 @@ function App() {
           .map((review) => review.question)
       )
     );
-    const missingQuestions = Array.from(
+    const rawMissingQuestions = Array.from(
       new Set([
         ...(isSetFurnitureIntake ? [] : draft?.questions || []),
         ...derivedMissingQuestions.filter((q) => !confirmedProjectQuestions.has(q))
       ])
     ).filter(isClientFacingClarification);
+    const origins = new Map(
+      projectJobs.map((job) => [
+        job,
+        new Set(normalizeClarificationQuestions(job.result_json?.questions, job.result_json?.open_questions))
+      ])
+    );
+    const recorded = new Set([...origins.values()].flatMap((q) => [...q]));
+    const remaining = new Set();
+    for (const job of projectJobs.length ? projectJobs : [selectedJob || {}]) {
+      const questions = rawMissingQuestions.filter(
+        (q) => origins.get(job)?.has(q) || (!recorded.has(q) && (!selectedJob || selectedJob.id === job.id))
+      );
+      for (const row of screenClientQuestions(job, questions, projectJobs).eligible) remaining.add(row.question);
+    }
+    const missingQuestions = [...remaining];
     const hasMissingInfo = missingQuestions.length > 0;
     const isIntakeApproved = ["approved", "rfq_ready"].includes(draft?.reviewStatus);
     const liveRfqPackage = adminRfqBatches.find(
@@ -8242,8 +8133,8 @@ function App() {
       },
       {
         label: "Target delivery date",
-        value: draft?.desiredDeliveryDate || draft?.deliveryWindow,
-        state: draft?.desiredDeliveryDate || draft?.deliveryWindow ? "done" : "pending"
+        value: expectedTiming,
+        state: expectedTiming ? "done" : "pending"
       },
       {
         label: "Furniture items and quantity",
@@ -8504,7 +8395,17 @@ function App() {
           });
         }
       }
-      return { job, file: getIntakeFileFromJob(job), candidates, view: buildOrderQuestions(job, candidates) };
+      for (const question of normalizeClarificationQuestions(
+        job.result_json?.review_routing?.proposed_client_questions
+      )) {
+        if (!candidates.some((c) => c.question === question)) candidates.push({ question });
+      }
+      return {
+        job,
+        file: getIntakeFileFromJob(job),
+        candidates,
+        view: buildOrderQuestions(job, candidates, projectJobs)
+      };
     });
     const mainQuestionSource =
       questionSources.find((s) => s.view.stage === "review") ||
@@ -8516,13 +8417,14 @@ function App() {
     const saveQuestionAction = async (job, action) => {
       const source = questionSources.find((s) => s.job.id === job.id);
       if (!source) throw new Error("stale");
-      const makeUpdate = (raw) =>
+      const makeUpdate = (raw, peers = projectJobs) =>
         action.type === "send"
           ? prepareQuestionRequest(
               raw,
               source.candidates,
               action.rows,
-              buildClarificationRequest({ questions: action.rows.map((r) => r.question) })
+              buildClarificationRequest({ questions: action.rows.map((r) => r.question) }),
+              { sourceChecked: action.sourceChecked, projectJobs: peers }
             )
           : reviewOrderAnswer(
               raw,
@@ -8544,7 +8446,7 @@ function App() {
       // Write against the source row, never the merged project or the signed preview projection.
       const current = await client
         .from("intake_jobs")
-        .select("id,updated_at,review_status,client_answers,result_json")
+        .select("id,project_id,intake_file_id,destination,updated_at,review_status,client_answers,result_json")
         .eq("id", job.id)
         .single();
       if (current.error) throw current.error;
@@ -8552,7 +8454,17 @@ function App() {
         await loadPrequoteWorkspace({ background: true });
         throw new Error("stale");
       }
-      const patch = makeUpdate(current.data);
+      let peers = [];
+      if (action.type === "send" && current.data.project_id) {
+        const siblings = await client
+          .from("intake_jobs")
+          .select("id,project_id,review_status,destination,client_answers,result_json")
+          .eq("project_id", current.data.project_id)
+          .neq("id", job.id);
+        if (siblings.error) throw siblings.error;
+        peers = siblings.data;
+      }
+      const patch = makeUpdate(current.data, peers);
       const saved = await client
         .from("intake_jobs")
         .update(patch)
@@ -9053,8 +8965,8 @@ function App() {
                   <strong>{currentDestination}</strong>
                 </div>
                 <div>
-                  <span>{label("期望到货日期", "Requested arrival date")}</span>
-                  <strong>{draft?.desiredDeliveryDate || draft?.deliveryWindow || "Pending"}</strong>
+                  <span>{label("客户期望时间", "Customer’s preferred timing")}</span>
+                  <strong>{expectedTiming || label("待确认", "Pending")}</strong>
                 </div>
                 <div>
                   <span>Submitted</span>
@@ -9501,8 +9413,8 @@ function App() {
                     <strong>{draft?.destination || order.projectLocation || "Pending"}</strong>
                   </div>
                   <div>
-                    <span>Target delivery</span>
-                    <strong>{draft?.desiredDeliveryDate || draft?.deliveryWindow || "Pending"}</strong>
+                    <span>{label("客户期望时间", "Customer’s preferred timing")}</span>
+                    <strong>{expectedTiming || label("待确认", "Pending")}</strong>
                   </div>
                   <div>
                     <span>Submitted</span>
@@ -9602,12 +9514,8 @@ function App() {
                 </div>
 
                 <div className="intake-action-stack">
-                  <button
-                    className="btn-secondary"
-                    onClick={handleAskClientForRevision}
-                    disabled={!hasMissingInfo || clarificationRequestSaving}
-                  >
-                    {clarificationRequestSaving ? "Sending request..." : "Ask client to complete missing info"}
+                  <button className="btn-secondary" onClick={handleAskClientForRevision} disabled={!hasMissingInfo}>
+                    Ask client to complete missing info
                   </button>
                   <button
                     className="btn-premium"
@@ -9715,7 +9623,7 @@ function App() {
                     </div>
                     <div className="admin-detail-block">
                       <strong>Delivery and budget</strong>
-                      <span>{draft?.desiredDeliveryDate || draft?.deliveryWindow || "Delivery date pending"}</span>
+                      <span>{expectedTiming || label("期望日期待确认", "Preferred date pending")}</span>
                       <span>
                         {draft?.targetBudget
                           ? `${draft.targetBudget} ${draft.currency || ""}`.trim()
@@ -9825,12 +9733,8 @@ function App() {
                 placeholder="Cho review note for drawing, BOM, material, dimensions, tolerance, and RFQ readiness..."
               />
               <div className="intake-approval-actions">
-                <button
-                  className="btn-secondary"
-                  onClick={handleAskClientForRevision}
-                  disabled={!hasMissingInfo || clarificationRequestSaving}
-                >
-                  {clarificationRequestSaving ? "Sending request..." : "Request clarification"}
+                <button className="btn-secondary" onClick={handleAskClientForRevision} disabled={!hasMissingInfo}>
+                  Request clarification
                 </button>
                 <button
                   className={`btn-premium ${isIntakeApproved && draft?.projectId ? "approval-complete" : ""}`}
@@ -11204,12 +11108,8 @@ function App() {
                 )}
 
                 <div className="review-action-row">
-                  <button
-                    className="btn-secondary"
-                    onClick={handleAskClientForRevision}
-                    disabled={clarificationRequestSaving}
-                  >
-                    {clarificationRequestSaving ? "Sending request..." : "Ask client"}
+                  <button className="btn-secondary" onClick={handleAskClientForRevision}>
+                    Ask client
                   </button>
                   <button className="btn-secondary" onClick={handleRejectIntakeReview}>
                     Reject

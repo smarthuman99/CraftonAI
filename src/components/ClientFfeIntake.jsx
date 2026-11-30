@@ -1,3 +1,5 @@
+import { useRef, useState } from "react";
+import { customerDeliveryLabel, readCustomerDelivery } from "../../shared/intakeDelivery.mjs";
 import {
   AlertCircle,
   ArrowLeft,
@@ -56,7 +58,11 @@ const getQuestionItem = (question, job) => {
 
 const getClientCompletionQuestions = (job) => {
   const clarificationRequest = job?.clarificationRequest;
-  if (clarificationRequest?.requires_admin_review && job.reviewStatus !== "revision_requested") return [];
+  if (
+    clarificationRequest?.requires_admin_review &&
+    (job.reviewStatus !== "revision_requested" || clarificationRequest.status !== "sent")
+  )
+    return [];
   const requestedItems = Array.isArray(clarificationRequest?.items) ? clarificationRequest.items : [];
   if (requestedItems.length) {
     return requestedItems.map((item, questionIndex) => ({
@@ -182,6 +188,9 @@ function ClientCompletion({
         <div>
           <span>{t(lang, "交付地点", "Destination")}</span>
           <strong>{job.destination || t(lang, "待确认", "To confirm")}</strong>
+          {rawJob?.result_json?.customer_delivery && (
+            <small>{customerDeliveryLabel(rawJob.result_json.customer_delivery, lang === "Cn")}</small>
+          )}
         </div>
         <div>
           <span>{t(lang, "家具款式", "Furniture lines")}</span>
@@ -396,13 +405,12 @@ function ClientFfeIntake({
   answers,
   answerState,
   projectName,
-  destination,
+  delivery,
   notes,
   fileInputRef,
   onFileSelect,
-  onRetryUpload,
+  onUpload,
   onProjectNameChange,
-  onDestinationChange,
   onNotesChange,
   onAnalyze,
   onAnswerChange,
@@ -412,6 +420,23 @@ function ClientFfeIntake({
   onBack,
   concierge
 }) {
+  const [fields, setFields] = useState({ country: "", city: "", kind: "", start: "", end: "" });
+  const submitting = useRef(false);
+  const changeField = (event) => {
+    const { name, value } = event.target;
+    setFields((previous) => ({ ...previous, [name]: value }));
+  };
+  const submitFile = async (event) => {
+    event.preventDefault();
+    const selection = readCustomerDelivery(fields);
+    if (submitting.current || !file || !selection) return;
+    submitting.current = true;
+    try {
+      await onUpload(selection);
+    } finally {
+      submitting.current = false;
+    }
+  };
   const analysisReady = isCompleteDraft(extractedJob);
   const analysisFailed = rawJob?.status === "failed";
   const isProcessing = Boolean(rawJob && !analysisReady && !analysisFailed);
@@ -497,151 +522,197 @@ function ClientFfeIntake({
                     <p>
                       {t(
                         lang,
-                        "选择文件即可，上传完成后我们会开始检查。",
-                        "Choose your file and we’ll start checking it as soon as the upload is complete."
+                        "选择文件，确认交付地点和期望日期后提交。",
+                        "Choose your file, then confirm the destination and your preferred timing."
                       )}
                     </p>
                   </div>
                 </div>
 
-                <div className="ffe-auto-route" aria-label={t(lang, "自动处理流程", "Automatic intake route")}>
-                  <FileSearch size={20} aria-hidden="true" />
-                  <div>
-                    <strong>{t(lang, "上传后自动进入 Client Completion", "Automatic Client Completion")}</strong>
-                    <span>
-                      {t(
-                        lang,
-                        "我们会整理文件内容，您只需确认仍缺少的项目资料。",
-                        "We’ll organise the file contents and ask you to confirm any missing project details."
+                <form onSubmit={submitFile}>
+                  <label className={`ffe-dropzone ${fileName ? "has-file" : ""}`}>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".pdf,.xlsx,.xls,.csv,.doc,.docx,.png,.jpg,.jpeg,.webp"
+                      onClick={(event) => {
+                        event.currentTarget.value = "";
+                      }}
+                      onChange={onFileSelect}
+                      disabled={uploading || analyzing || isProcessing}
+                    />
+                    <span className="ffe-upload-icon">
+                      {uploading || analyzing || isProcessing ? (
+                        <LoaderCircle className="ffe-spin" size={30} />
+                      ) : (
+                        <UploadCloud size={30} />
                       )}
                     </span>
-                  </div>
-                </div>
+                    <strong>
+                      {uploading
+                        ? t(lang, "正在安全上传...", "Uploading securely...")
+                        : analyzing || isProcessing
+                          ? t(lang, "我们正在检查您的文件…", "We’re checking your files…")
+                          : fileName
+                            ? t(lang, "更换 FF&E 文件", "Replace FF&E file")
+                            : t(lang, "选择或拖放 FF&E 文件", "Choose or drop an FF&E file")}
+                    </strong>
+                    <span>
+                      {t(lang, "支持 PDF、Excel、CSV、Word 及参考图片", "PDF, Excel, CSV, Word and reference images")}
+                    </span>
+                    <small>{t(lang, "PDF 最大 250MB；支持断点续传", "PDF up to 250MB with resumable upload")}</small>
+                  </label>
 
-                <label className={`ffe-dropzone ${fileName ? "has-file" : ""}`}>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".pdf,.xlsx,.xls,.csv,.doc,.docx,.png,.jpg,.jpeg,.webp"
-                    onClick={(event) => {
-                      event.currentTarget.value = "";
-                    }}
-                    onChange={onFileSelect}
-                    disabled={uploading || analyzing || isProcessing}
-                  />
-                  <span className="ffe-upload-icon">
-                    {uploading || analyzing || isProcessing ? (
-                      <LoaderCircle className="ffe-spin" size={30} />
-                    ) : (
-                      <UploadCloud size={30} />
-                    )}
-                  </span>
-                  <strong>
-                    {uploading
-                      ? t(lang, "正在安全上传...", "Uploading securely...")
-                      : analyzing || isProcessing
-                        ? t(lang, "我们正在检查您的文件…", "We’re checking your files…")
-                        : fileName
-                          ? t(lang, "更换 FF&E 文件", "Replace FF&E file")
-                          : t(lang, "选择或拖放 FF&E 文件", "Choose or drop an FF&E file")}
-                  </strong>
-                  <span>
-                    {t(lang, "支持 PDF、Excel、CSV、Word 及参考图片", "PDF, Excel, CSV, Word and reference images")}
-                  </span>
-                  <small>{t(lang, "PDF 最大 250MB；支持断点续传", "PDF up to 250MB with resumable upload")}</small>
-                </label>
-
-                {uploading && (
-                  <div className="ffe-upload-progress" role="status" aria-live="polite">
-                    <div>
-                      <span>{t(lang, "文件上传进度", "File upload progress")}</span>
-                      <strong>{Math.max(0, Math.min(100, Number(uploadProgress || 0)))}%</strong>
-                    </div>
-                    <progress max="100" value={Math.max(0, Math.min(100, Number(uploadProgress || 0)))} />
-                    <small>
-                      {t(
-                        lang,
-                        "网络中断后可继续上传，无需拆分文件。",
-                        "An interrupted upload can resume without splitting the file."
-                      )}
-                    </small>
-                  </div>
-                )}
-
-                {fileName && (
-                  <div className={`ffe-file-row${uploadFailed ? " is-error" : ""}`} role="status" aria-live="polite">
-                    <FileSpreadsheet size={22} aria-hidden="true" />
-                    <div>
-                      <strong>{fileName}</strong>
-                      <span>
-                        {[formatFileSize(file?.size), fileStatusLabel, !uploadFailed && uploadStatus]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
-                    </div>
-                    {uploadFailed ? (
-                      <AlertCircle size={19} aria-label={t(lang, "上传失败", "Upload failed")} />
-                    ) : uploading ? (
-                      <LoaderCircle className="ffe-spin" size={19} aria-label={t(lang, "正在上传", "Uploading")} />
-                    ) : fileUploaded ? (
-                      <CheckCircle2 size={19} aria-label={t(lang, "上传成功", "Upload complete")} />
-                    ) : null}
-                  </div>
-                )}
-
-                <details className="ffe-optional-context">
-                  <summary>{t(lang, "添加可选提示", "Add optional context")}</summary>
-                  <p>
-                    {t(
-                      lang,
-                      "如果文件命名不清楚，可先告诉我们项目名或交付城市。",
-                      "If the file is ambiguous, add a project name or delivery city to guide the extraction."
-                    )}
-                  </p>
-                  <div className="ffe-context-grid">
-                    <label>
-                      <span>{t(lang, "项目名称（可选）", "Project name (optional)")}</span>
-                      <input
-                        value={projectName}
-                        onChange={(event) => onProjectNameChange(event.target.value)}
-                        placeholder="e.g. Luna Hotel"
-                      />
-                    </label>
-                    <label>
-                      <span>{t(lang, "交付地点（可选）", "Destination (optional)")}</span>
-                      <input
-                        value={destination}
-                        onChange={(event) => onDestinationChange(event.target.value)}
-                        placeholder="e.g. London, UK"
-                      />
-                    </label>
-                    <label className="is-wide">
-                      <span>{t(lang, "补充说明（可选）", "Additional note (optional)")}</span>
-                      <textarea
-                        value={notes}
-                        onChange={(event) => onNotesChange(event.target.value)}
-                        placeholder={t(
+                  {uploading && (
+                    <div className="ffe-upload-progress" role="status" aria-live="polite">
+                      <div>
+                        <span>{t(lang, "文件上传进度", "File upload progress")}</span>
+                        <strong>{Math.max(0, Math.min(100, Number(uploadProgress || 0)))}%</strong>
+                      </div>
+                      <progress max="100" value={Math.max(0, Math.min(100, Number(uploadProgress || 0)))} />
+                      <small>
+                        {t(
                           lang,
-                          "例如：请重点核对大堂及餐厅区域。",
-                          "For example: prioritise the lobby and restaurant schedules."
+                          "网络中断后可继续上传，无需拆分文件。",
+                          "An interrupted upload can resume without splitting the file."
                         )}
-                      />
-                    </label>
-                  </div>
-                </details>
+                      </small>
+                    </div>
+                  )}
 
-                {warning && (
-                  <div className="ffe-inline-alert is-error" role="alert">
-                    <AlertCircle size={17} aria-hidden="true" />
-                    <span>{customerServiceError(warning, lang)}</span>
-                  </div>
-                )}
+                  {fileName && (
+                    <div className={`ffe-file-row${uploadFailed ? " is-error" : ""}`} role="status" aria-live="polite">
+                      <FileSpreadsheet size={22} aria-hidden="true" />
+                      <div>
+                        <strong>{fileName}</strong>
+                        <span>
+                          {[formatFileSize(file?.size), fileStatusLabel, !uploadFailed && uploadStatus]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      </div>
+                      {uploadFailed ? (
+                        <AlertCircle size={19} aria-label={t(lang, "上传失败", "Upload failed")} />
+                      ) : uploading ? (
+                        <LoaderCircle className="ffe-spin" size={19} aria-label={t(lang, "正在上传", "Uploading")} />
+                      ) : fileUploaded ? (
+                        <CheckCircle2 size={19} aria-label={t(lang, "上传成功", "Upload complete")} />
+                      ) : null}
+                    </div>
+                  )}
 
-                {uploadFailed && file && onRetryUpload && (
-                  <button type="button" className="ffe-primary-button ffe-retry-upload" onClick={onRetryUpload}>
-                    <UploadCloud size={18} aria-hidden="true" />
-                    {t(lang, "重新上传此文件", "Retry this upload")}
-                  </button>
+                  {!rawJob && (
+                    <fieldset className="ffe-delivery-fields" disabled={uploading || analyzing}>
+                      <legend>{t(lang, "交付安排", "Delivery preferences")}</legend>
+                      <div className="ffe-context-grid">
+                        <label>
+                          <span>{t(lang, "国家或地区", "Country or region")}</span>
+                          <input
+                            required
+                            name="country"
+                            pattern={".*\\S.*"}
+                            autoComplete="shipping country-name"
+                            value={fields.country}
+                            onChange={changeField}
+                          />
+                        </label>
+                        <label>
+                          <span>{t(lang, "城市", "City")}</span>
+                          <input
+                            required
+                            name="city"
+                            pattern={".*\\S.*"}
+                            autoComplete="shipping address-level2"
+                            value={fields.city}
+                            onChange={changeField}
+                          />
+                        </label>
+                        <label className="is-wide">
+                          <span>{t(lang, "期望到货或安装时间", "Preferred arrival or installation")}</span>
+                          <select required name="kind" value={fields.kind} onChange={changeField}>
+                            <option value="">{t(lang, "请选择", "Select an option")}</option>
+                            <option value="arrival">{t(lang, "期望到货", "Preferred arrival")}</option>
+                            <option value="installation">{t(lang, "期望安装", "Preferred installation")}</option>
+                            <option value="undecided">{t(lang, "尚未确定", "Not decided yet")}</option>
+                          </select>
+                        </label>
+                        {["arrival", "installation"].includes(fields.kind) && (
+                          <>
+                            <label>
+                              <span>{t(lang, "期望日期", "Preferred date")}</span>
+                              <input required name="start" type="date" value={fields.start} onChange={changeField} />
+                            </label>
+                            <label>
+                              <span>{t(lang, "截至日期（如为时间范围）", "End date (for a range)")}</span>
+                              <input
+                                name="end"
+                                type="date"
+                                min={fields.start}
+                                value={fields.end}
+                                onChange={changeField}
+                              />
+                            </label>
+                          </>
+                        )}
+                      </div>
+                      <small>
+                        {t(
+                          lang,
+                          "实际生产及出货日期由工厂确认，到货安排由管理员结合运输时间回复。",
+                          "The factory confirms production and dispatch. Your project manager confirms arrival with the shipping schedule."
+                        )}
+                      </small>
+                    </fieldset>
+                  )}
+                  <details className="ffe-optional-context">
+                    <summary>{t(lang, "添加可选提示", "Add optional context")}</summary>
+                    <p>{t(lang, "可填写项目名或补充文件说明。", "Add a project name or a note about your file.")}</p>
+                    <div className="ffe-context-grid">
+                      <label>
+                        <span>{t(lang, "项目名称（可选）", "Project name (optional)")}</span>
+                        <input
+                          value={projectName}
+                          onChange={(event) => onProjectNameChange(event.target.value)}
+                          placeholder="e.g. Luna Hotel"
+                        />
+                      </label>
+                      <label className="is-wide">
+                        <span>{t(lang, "补充说明（可选）", "Additional note (optional)")}</span>
+                        <textarea
+                          value={notes}
+                          onChange={(event) => onNotesChange(event.target.value)}
+                          placeholder={t(
+                            lang,
+                            "例如：请重点核对大堂及餐厅区域。",
+                            "For example: prioritise the lobby and restaurant schedules."
+                          )}
+                        />
+                      </label>
+                    </div>
+                  </details>
+
+                  {warning && (
+                    <div className="ffe-inline-alert is-error" role="alert">
+                      <AlertCircle size={17} aria-hidden="true" />
+                      <span>{customerServiceError(warning, lang)}</span>
+                    </div>
+                  )}
+
+                  {!rawJob && (
+                    <button
+                      type="submit"
+                      className="ffe-primary-button ffe-retry-upload"
+                      disabled={!file || uploading || analyzing}
+                    >
+                      <UploadCloud size={18} aria-hidden="true" />
+                      {t(lang, "确认并提交文件", "Confirm and submit file")}
+                    </button>
+                  )}
+                </form>
+                {delivery && (
+                  <p>
+                    {[delivery.city, delivery.country].join(", ")} · {customerDeliveryLabel(delivery, lang === "Cn")}
+                  </p>
                 )}
 
                 {isProcessing && (

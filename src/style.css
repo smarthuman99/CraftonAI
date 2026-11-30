@@ -10932,6 +10932,15 @@ select:focus,
   font-size: 12px;
 }
 
+.ffe-delivery-fields {
+  min-width: 0;
+  margin: 18px 0;
+  padding: 0;
+  border: 0;
+}
+.ffe-delivery-fields legend { margin-bottom: 10px; font-weight: 600; }
+.ffe-delivery-fields small { display: block; margin-top: 9px; color: var(--ffe-body); }
+
 .ffe-context-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -10957,6 +10966,7 @@ select:focus,
 }
 
 .ffe-context-grid input,
+.ffe-context-grid select,
 .ffe-context-grid textarea {
   width: 100%;
   min-height: 44px;
@@ -10977,6 +10987,7 @@ select:focus,
 }
 
 .ffe-context-grid input:focus,
+.ffe-context-grid select:focus,
 .ffe-context-grid textarea:focus {
   border-color: var(--ffe-walnut);
   box-shadow: 0 0 0 2px rgba(74, 53, 37, 0.08);

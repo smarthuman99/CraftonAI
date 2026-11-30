@@ -8,6 +8,7 @@ import { reconcileSpreadsheetRows, applySpreadsheetCompleteness } from "./lib/in
 import { createSupabaseAdmin } from "./lib/supabaseAdmin.mjs";
 import { parseIntakeBrief } from "./lib/intakeProcessor.mjs";
 import { prepareInitialClientCompletion } from "./lib/intakeClientCompletion.mjs";
+import { applyCustomerDelivery } from "../shared/intakeDelivery.mjs";
 import { bindIntakeResultToOwner } from "./lib/intakeOwnership.mjs";
 import {
   extractIntakeSource,
@@ -162,10 +163,15 @@ async function processJob(job) {
     }
     if (manifest) result = applySpreadsheetCompleteness(result, manifest, source.sourceMetadata);
   }
-  result = await bindResultToOwnerProfile(result, userId);
+  result = applyCustomerDelivery(await bindResultToOwnerProfile(result, userId), job.result_json?.customer_delivery);
   const completedAt = new Date().toISOString();
   const clientCompletion = prepareInitialClientCompletion({
     result,
+    requireAdminSend: Boolean(
+      result.customer_delivery ||
+      file?.intake_type === "FFE_SCHEDULE" ||
+      job.brief_text?.includes("Source: customer FF&E schedule upload")
+    ),
     jobId: job.id,
     createdAt: completedAt
   });

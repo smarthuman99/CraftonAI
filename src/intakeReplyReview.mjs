@@ -1,3 +1,4 @@
+import { questionOwner, screenClientQuestions } from "../shared/intakeQuestionCheck.mjs";
 const list = (value) => (Array.isArray(value) ? value : []);
 const textOf = (entry) => (typeof entry === "string" ? entry : entry?.question || entry?.text || entry?.message || "");
 const normalized = (s) =>
@@ -7,15 +8,12 @@ const normalized = (s) =>
     .toLowerCase();
 const scopeOf = (row) =>
   row?.item_id || (row?.scope !== "project" && Number.isInteger(row?.item_index) ? "#" + row.item_index : "");
-export const isClientFacingClarification = (question) =>
-  !/(?:confirm as formal drawing|system[- ]generated drawing|manual image review|cho (?:must|needs to) review|internal review)/i.test(
-    textOf(question)
-  );
+export const isClientFacingClarification = (question) => questionOwner(question) === "client";
 export const questionKey = (row) => JSON.stringify([normalized(textOf(row)), scopeOf(row)]);
 const sameAnswer = (a, b) =>
   (a.id && b.id ? a.id === b.id : questionKey(a) === questionKey(b)) && a.answer === b.answer;
 
-export function buildOrderQuestions(job, candidates = []) {
+export function buildOrderQuestions(job, candidates = [], projectJobs = []) {
   const result = job.result_json || {};
   const workflow = result.clarification_workflow || {};
   const request = result.clarification_request || {};
@@ -119,12 +117,25 @@ export function buildOrderQuestions(job, candidates = []) {
     for (const answer of list(round.answers))
       if (answer.answer) previousAnswers.set(questionKey(answer), answer.answer);
   }
-  const entries = [...rows.values()].map((r) => ({
+  const internalRows = [
+    ...new Set(
+      [...list(result.questions), ...list(result.open_questions), ...candidates]
+        .filter((q) => !isClientFacingClarification(q))
+        .map(textOf)
+    )
+  ];
+  const checked = screenClientQuestions(
+    job,
+    [...rows.values()].filter((r) => r.state === "draft").concat(internalRows),
+    projectJobs
+  );
+  const entries = [...[...rows.values()].filter((r) => r.state !== "draft"), ...checked.eligible].map((r) => ({
     ...r,
     suggested: r.state === "draft" && !r.answer && !r.required && !recordedKeys.has(r.key),
     previousAnswer: previousAnswers.get(r.key)
   }));
   const sourceReview =
+    checked.excluded.some((r) => r.reason === "internal") ||
     workflow.status === "manual_review_required" ||
     result.review_routing?.route === "internal_review" ||
     result.evidence_gate?.final?.status === "internal_review_required";
@@ -143,6 +154,7 @@ export function buildOrderQuestions(job, candidates = []) {
               : "done";
   return {
     entries,
+    excluded: checked.excluded,
     stage,
     approved,
     sourceReview,
@@ -156,15 +168,23 @@ export function buildOrderQuestions(job, candidates = []) {
   };
 }
 
-export function prepareQuestionRequest(job, candidates, selected, newRequest) {
-  const view = buildOrderQuestions(job, candidates);
+export function prepareQuestionRequest(
+  job,
+  candidates,
+  selected,
+  newRequest,
+  { sourceChecked = false, projectJobs = [] } = {}
+) {
+  const view = buildOrderQuestions(job, candidates, projectJobs);
   if (view.approved || !["ask", "internal", "done"].includes(view.stage)) throw new Error("stale");
-  const items = [...new Map(selected.map((row) => [questionKey(row), row])).values()];
-  if (!items.length || items.some((row) => !textOf(row).trim())) throw new Error("empty");
-  if (items.some((row) => !isClientFacingClarification(row))) throw new Error("internal");
+  const { eligible: items, excluded } = screenClientQuestions(job, selected, projectJobs);
+  if (!items.length)
+    throw new Error(excluded.some((r) => ["internal", "factory"].includes(r.reason)) ? "internal" : "empty");
+  if (items.some((row) => row.needsSourceCheck) && !sourceChecked) throw new Error("source_check");
   const request = {
     ...newRequest,
     requires_admin_review: true,
+    ...(sourceChecked ? { source_checked_at: newRequest.sent_at } : {}),
     scope: items.every((r) => scopeOf(r) && scopeOf(r) === scopeOf(items[0])) ? "item" : "project",
     questions: items.map((r) => textOf(r).trim()),
     items: items.map((r, i) => ({
