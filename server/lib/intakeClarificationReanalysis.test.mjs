@@ -102,6 +102,10 @@ test("applies client-supported patches, replaces resolved questions and preserve
       remaining_questions: [],
       new_questions: [],
       change_summary: ["Delivery address, date and sofa finish confirmed."],
+      text_translations: [
+        { en: "Please confirm the finish for Outdoor Sofa.", cn: "请确认户外沙发的饰面。" },
+        { en: "Unrelated comment", cn: "无关备注" }
+      ],
       confidence: 0.96
     }
   });
@@ -113,6 +117,12 @@ test("applies client-supported patches, replaces resolved questions and preserve
   assert.equal(applied.result.items[0].finish, "Natural rattan, clear matte coat");
   assert.equal(applied.result.items[0].technical_drawing.drawing_storage_path, "drawings/sofa.png");
   assert.equal(applied.result.clarification_history.length, 1);
+  const history = applied.result.clarification_history[0];
+  assert.deepEqual(applied.workflow.text_translations, [
+    { en: "Please confirm the finish for Outdoor Sofa.", cn: "请确认户外沙发的饰面。" }
+  ]);
+  assert.deepEqual(history.text_translations, applied.workflow.text_translations);
+  assert.equal(history.answers[2].answer, answeredQuestions[2].answer);
   assert.deepEqual(applied.result.clarification_history[0].applied_patch.project.desired_delivery_date, {
     from: "To confirm",
     to: "2026-10-20"

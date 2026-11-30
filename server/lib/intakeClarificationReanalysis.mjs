@@ -238,6 +238,15 @@ export function applyClarificationAnalysis({
     ...(Array.isArray(analysis.change_summary) ? analysis.change_summary : []),
     ...appliedChanges
   ]).slice(0, 30);
+  const displayTexts = new Set([
+    ...answeredQuestions.map((item) => item.question),
+    ...remainingQuestions,
+    ...changeSummary
+  ]);
+  const translations = (Array.isArray(analysis.text_translations) ? analysis.text_translations : [])
+    .filter((pair) => typeof pair?.en === "string" && typeof pair?.cn === "string")
+    .map(({ en, cn }) => ({ en: clean(en), cn: clean(cn) }))
+    .filter(({ en, cn }) => en && cn && (displayTexts.has(en) || displayTexts.has(cn)));
   const workflow = {
     version: 2,
     status: evidenceBlocked
@@ -259,6 +268,7 @@ export function applyClarificationAnalysis({
     confidence: boundedNumber(analysis.confidence, 0, 1),
     bom_draft_ready: readyForApproval,
     change_summary: changeSummary,
+    text_translations: translations,
     summary_en: evidenceBlocked
       ? "Client answers were saved. Unresolved source evidence still requires internal review."
       : clean(analysis.summary_en) ||
@@ -282,6 +292,7 @@ export function applyClarificationAnalysis({
       scope,
       item_id
     })),
+    text_translations: translations,
     resolved_question_ids: [...resolvedIds],
     remaining_questions: remainingQuestions,
     analyzed_at: analyzedAt,
@@ -389,6 +400,7 @@ async function requestClarificationReanalysis({ job, result, request, answeredQu
     remaining_questions: ["customer-facing question"],
     new_questions: ["new blocking question only if evidence conflicts"],
     change_summary: ["concise field change"],
+    text_translations: [{ en: "English text", cn: "简体中文译文" }],
     confidence: 0.9,
     summary_en: "string",
     summary_cn: "string"
@@ -405,6 +417,7 @@ async function requestClarificationReanalysis({ job, result, request, answeredQu
     "Mark a question resolved only when the supplied answer clearly resolves it and the corresponding patch is complete.",
     "When an answer is partial, ambiguous, contradictory, or says it is still pending, keep a focused remaining question.",
     "Do not include internal drawing-approval work as a client question.",
+    "Provide aligned English and Simplified Chinese text_translations for the requested questions, remaining/new questions and your change_summary entries. Copy each original question or change verbatim in its language. Preserve item references, dates, numbers and units in translations. Never translate customer answers.",
     "Return strict JSON only with this shape:",
     JSON.stringify(schemaExample)
   ].join("\n");

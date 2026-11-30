@@ -4,7 +4,6 @@
  */
 
 import React, { useState, useEffect, useRef } from "react";
-import { createPortal } from "react-dom";
 import { createClient } from "@supabase/supabase-js";
 import * as tus from "tus-js-client";
 import mockData from "./mockData";
@@ -42,7 +41,7 @@ const ClientFfeIntake = deferredWorkspace(() => import("./components/ClientFfeIn
 import CraftonHomepage from "./components/CraftonHomepage";
 import SiteNavigation from "./components/SiteNavigation";
 const SupplierProductionPortal = deferredWorkspace(() => import("./components/SupplierProductionPortal"));
-import { AdminLocalized, adminText } from "./adminI18n";
+import { AdminLocalized, adminText, createAdminPortal, intakeReviewText } from "./adminI18n";
 import { deriveProjectLifecycle, mergeProjectJobSources } from "./projectLifecycle.js";
 import { normalizeProjectItemsForLoading } from "./loadingAiProjectItems.js";
 import { callWorkflowAi } from "./components/workflowAiClient.js";
@@ -675,6 +674,8 @@ const normalizeReviewJob = (job = {}) => {
       finishEn: item.finish_en || item.finishEn || "",
       finishCn: item.finish_cn || item.finishCn || "",
       color: item.color_en || item.color_cn || item.color || "",
+      colorCn: item.color_cn || item.colorCn || "",
+      colorEn: item.color_en || item.colorEn || "",
       hardware: item.hardware || "",
       visibleFeatures: item.visible_features_en || item.visible_features_cn || [],
       visualConfidence: Number(item.confidence || 0),
@@ -5925,7 +5926,7 @@ function App() {
       merged.reviewStatus === "approved"
         ? "Intake draft approved. Specs are ready for RFQ package preparation."
         : merged.clarificationWorkflow?.status === "ready_for_approval"
-          ? merged.clarificationWorkflow.summaryEn || "Crafton updated the intake draft. It is ready for Cho approval."
+          ? "Crafton updated the intake draft. It is ready for Cho approval."
           : ""
     );
     setIntakeApprovalSaving(false);
@@ -8362,6 +8363,27 @@ function App() {
     const currentOrderCount = draft?.orderCount || projectJobs.length || 1;
     const clarificationWorkflow = draft?.clarificationWorkflow || {};
     const latestClarificationHistory = (draft?.clarificationHistory || []).slice(-1)[0] || {};
+    const reviewText = (text) => intakeReviewText(text, lang, clarificationWorkflow.text_translations);
+    const displayItemField = (cn, en, fallback) => {
+      const values = lang === "Cn" ? [cn, en] : [en, cn];
+      return (
+        values.find(
+          (value) =>
+            value &&
+            !isPendingIntakeValue(value) &&
+            value !== "Customer bespoke item" &&
+            value !== "Submitted Bespoke Item"
+        ) || fallback
+      );
+    };
+    const itemDisplayName = (item, index) =>
+      displayItemField(
+        item.typeCn || item.item_type_cn,
+        item.typeEn || item.item_type_en,
+        `Furniture item ${index + 1}`
+      );
+    const itemDisplayMaterial = (item) =>
+      displayItemField(item.materialCn || item.material_cn, item.materialEn || item.material_en, "Material to confirm");
     const hasClarificationAnalysis = [
       "analyzing",
       "ready_for_approval",
@@ -8384,7 +8406,11 @@ function App() {
         label: "BOM & concept views",
         detail: intakeBomDraftGenerated ? "Draft generated" : "Ready after review"
       },
-      { code: "S04", label: "Approval", detail: isIntakeApproved ? "Approved by Cho" : "Awaiting approval" },
+      {
+        code: "S04",
+        label: lang === "Cn" ? "审批" : "Approval",
+        detail: isIntakeApproved ? "Approved by Cho" : "Awaiting approval"
+      },
       { code: "S05", label: "RFQ", detail: liveRfqPackage ? "Package ready" : "Not started" }
     ];
     const primaryWorkflowAction = liveRfqPackage
@@ -8425,7 +8451,7 @@ function App() {
                   <small>Project directory</small>
                   <strong>{currentProjectName}</strong>
                 </span>
-                <span>{clientGroups.length} clients</span>
+                <span>{`${clientGroups.length} clients`}</span>
               </summary>
               <div>
                 {clientGroups.flatMap((clientGroup) =>
@@ -8458,7 +8484,7 @@ function App() {
               <h2 id="intake-next-project-title">{currentProjectName}</h2>
               <p>
                 {currentClientName} <span aria-hidden="true">·</span> {currentDestination}{" "}
-                <span aria-hidden="true">·</span> {currentOrderCount} order{currentOrderCount === 1 ? "" : "s"}
+                <span aria-hidden="true">·</span> {`${currentOrderCount} order${currentOrderCount === 1 ? "" : "s"}`}
               </p>
             </div>
             <div className="intake-next-hero-action">
@@ -8505,7 +8531,9 @@ function App() {
                 <span className="intake-next-kicker">Workflow</span>
                 <h3 id="intake-next-stage-title">Project stage</h3>
               </div>
-              <span>Current · {intakeStages[intakeProgressIndex].label}</span>
+              <span>
+                {lang === "Cn" ? "当前阶段" : "Current"} · {intakeStages[intakeProgressIndex].label}
+              </span>
             </div>
             <div className="intake-next-stage-track">
               {intakeStages.map((stage, index) => (
@@ -8555,9 +8583,14 @@ function App() {
                           : "Client answers need manual review"}
                   </strong>
                   <p>
-                    {clarificationWorkflow.summary_en ||
-                      clarificationWorkflow.summaryEn ||
-                      "Client answers and the latest project draft are available for review."}
+                    {reviewText(
+                      (lang === "Cn" && (clarificationWorkflow.summary_cn || clarificationWorkflow.summaryCn)) ||
+                        clarificationWorkflow.summary_en ||
+                        clarificationWorkflow.summaryEn ||
+                        clarificationWorkflow.summary_cn ||
+                        clarificationWorkflow.summaryCn ||
+                        "Client answers and the latest project draft are available for review."
+                    )}
                   </p>
                 </div>
               </div>
@@ -8577,8 +8610,9 @@ function App() {
                 <div>
                   <strong>Project information needs attention</strong>
                   <p>
-                    {projectQuestions.length} question{projectQuestions.length === 1 ? " affects" : "s affect"} the
-                    whole order rather than one line item.
+                    {lang === "Cn"
+                      ? `有 ${projectQuestions.length} 个待确认问题涉及整份订单。`
+                      : `${projectQuestions.length} question${projectQuestions.length === 1 ? " affects" : "s affect"} the whole order rather than one line item.`}
                   </p>
                 </div>
               </div>
@@ -8627,16 +8661,10 @@ function App() {
                 {filteredIntakeItems.map((record) => {
                   const { item, index, drawing, drawingUrl, actionCount } = record;
                   const itemImageUrl = item.imageUrl || item.image_url || "";
-                  const itemName =
-                    item.typeEn ||
-                    item.typeCn ||
-                    item.item_type_en ||
-                    item.item_type_cn ||
-                    `Furniture item ${index + 1}`;
+                  const itemName = itemDisplayName(item, index);
                   const itemCode =
                     item.sku || item.skuCode || item.itemNo || item.id || `ITEM ${String(index + 1).padStart(2, "0")}`;
-                  const material =
-                    item.materialEn || item.materialCn || item.material_en || item.material_cn || "Material to confirm";
+                  const material = itemDisplayMaterial(item);
                   const dimensions =
                     item.dimensionsText ||
                     item.dimensions_text ||
@@ -8656,7 +8684,7 @@ function App() {
                         </div>
                         <div>
                           <strong>{itemName}</strong>
-                          <small>{itemCode}</small>
+                          <small translate="no">{itemCode}</small>
                         </div>
                       </div>
                       <div className="intake-next-item-qty" data-label="Qty">
@@ -8668,11 +8696,16 @@ function App() {
                       </div>
                       <div className="intake-next-item-drawing" data-label="Drawing">
                         {drawingUrl ? (
-                          <a href={drawingUrl} target="_blank" rel="noreferrer" title={`Open ${itemName} drawing`}>
+                          <a
+                            href={drawingUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            title={lang === "Cn" ? `打开「${itemName}」的图纸` : `Open ${itemName} drawing`}
+                          >
                             <PortalImage
                               src={drawingUrl}
                               reference={item.technicalDrawing?.thumbnailRef}
-                              alt={`${itemName} drawing`}
+                              alt={lang === "Cn" ? `${itemName}图纸` : `${itemName} drawing`}
                             />
                           </a>
                         ) : (
@@ -8719,7 +8752,7 @@ function App() {
               <span>
                 <strong>Source order & documents</strong>
                 <small>
-                  {referenceAssets.length} attached reference{referenceAssets.length === 1 ? "" : "s"}
+                  {`${referenceAssets.length} attached reference${referenceAssets.length === 1 ? "" : "s"}`}
                 </small>
               </span>
               <i className="fa-solid fa-chevron-down" aria-hidden="true"></i>
@@ -8772,7 +8805,7 @@ function App() {
               <span>
                 <strong>BOM & concept references</strong>
                 <small>
-                  {conceptDrawingCount} concept view{conceptDrawingCount === 1 ? "" : "s"} · not for manufacture
+                  {`${conceptDrawingCount} concept view${conceptDrawingCount === 1 ? "" : "s"} · not for manufacture`}
                 </small>
               </span>
               <i className="fa-solid fa-chevron-down" aria-hidden="true"></i>
@@ -8780,7 +8813,7 @@ function App() {
             {intakeDisclosure === "drawings" && (
               <div className="intake-next-disclosure-panel intake-next-drawing-grid">
                 {enrichedIntakeItems.map((record) => {
-                  const itemName = record.item.typeEn || record.item.typeCn || `Furniture item ${record.index + 1}`;
+                  const itemName = itemDisplayName(record.item, record.index);
                   return (
                     <button type="button" key={record.key} onClick={() => setIntakeDetailKey(record.key)}>
                       <span>
@@ -8851,8 +8884,16 @@ function App() {
                         {latestClarificationHistory.answers.map((entry, index) => (
                           <div key={entry.id || `${entry.question}-${index}`}>
                             <span>{entry.answer ? "ANSWERED" : "NO ANSWER"}</span>
-                            <strong>{entry.question}</strong>
-                            <small>{entry.answer || "No client answer was submitted."}</small>
+                            <strong>
+                              {intakeReviewText(
+                                entry.question,
+                                lang,
+                                latestClarificationHistory.text_translations || clarificationWorkflow.text_translations
+                              )}
+                            </strong>
+                            <small translate={entry.answer ? "no" : undefined}>
+                              {entry.answer || "No client answer was submitted."}
+                            </small>
                           </div>
                         ))}
                       </div>
@@ -8862,7 +8903,7 @@ function App() {
                         <span className="intake-next-kicker">Draft updates</span>
                         <ol className="intake-next-question-list">
                           {clarificationWorkflow.change_summary.map((change, index) => (
-                            <li key={`${change}-${index}`}>{change}</li>
+                            <li key={`${change}-${index}`}>{reviewText(change)}</li>
                           ))}
                         </ol>
                       </div>
@@ -8892,7 +8933,7 @@ function App() {
                 <label>
                   <span>Internal review note</span>
                   <textarea
-                    value={reviewNote}
+                    value={reviewNote === draft?.reviewNotes ? adminText(reviewNote, lang) : reviewNote}
                     onChange={(event) => setReviewNote(event.target.value)}
                     disabled={intakeApprovalSaving}
                     placeholder="Note item identity, quantity, material, dimensions, tolerance or RFQ readiness..."
@@ -8901,7 +8942,7 @@ function App() {
                 <div>
                   {approvalBlockerCount > 0 && (
                     <small className="intake-next-approval-guidance" role="status">
-                      Required before approval: {approvalBlockerCopy}.
+                      {`Required before approval: ${approvalBlockerCopy}.`}
                     </small>
                   )}
                   <button
@@ -8939,7 +8980,7 @@ function App() {
           )}
 
           {(isProjectDetailOpen || selectedIntakeItem) &&
-            createPortal(
+            createAdminPortal(
               <div
                 className="intake-next-sheet-backdrop"
                 role="presentation"
@@ -8961,7 +9002,7 @@ function App() {
                       <h2 id="intake-next-sheet-title">
                         {isProjectDetailOpen
                           ? currentProjectName
-                          : selectedIntakeItem?.item.typeEn || selectedIntakeItem?.item.typeCn || "Furniture item"}
+                          : itemDisplayName(selectedIntakeItem.item, selectedIntakeItem.index)}
                       </h2>
                     </div>
                     <button type="button" onClick={() => setIntakeDetailKey("")} aria-label="Close detail panel">
@@ -8973,7 +9014,7 @@ function App() {
                     <div className="intake-next-sheet-body">
                       <div className="intake-next-sheet-summary">
                         <span>
-                          {projectQuestions.length} open project question{projectQuestions.length === 1 ? "" : "s"}
+                          {`${projectQuestions.length} open project question${projectQuestions.length === 1 ? "" : "s"}`}
                         </span>
                         <p>
                           These decisions affect the order as a whole, so they stay at project level instead of being
@@ -8982,7 +9023,7 @@ function App() {
                       </div>
                       <ol className="intake-next-question-list">
                         {projectQuestions.map(({ question, questionIndex }) => (
-                          <li key={`${question}-${questionIndex}`}>{question}</li>
+                          <li key={`${question}-${questionIndex}`}>{reviewText(question)}</li>
                         ))}
                       </ol>
                       <button
@@ -9035,18 +9076,23 @@ function App() {
                         </div>
                         <div>
                           <span>Material</span>
-                          <strong>
-                            {selectedIntakeItem.item.materialEn ||
-                              selectedIntakeItem.item.materialCn ||
-                              selectedIntakeItem.item.material_en ||
-                              selectedIntakeItem.item.material_cn ||
-                              "To confirm"}
-                          </strong>
+                          <strong>{itemDisplayMaterial(selectedIntakeItem.item)}</strong>
                         </div>
                         <div>
                           <span>Finish / colour</span>
                           <strong>
-                            {[selectedIntakeItem.item.finish, selectedIntakeItem.item.color]
+                            {[
+                              displayItemField(
+                                selectedIntakeItem.item.finishCn,
+                                selectedIntakeItem.item.finishEn,
+                                selectedIntakeItem.item.finish
+                              ),
+                              displayItemField(
+                                selectedIntakeItem.item.colorCn,
+                                selectedIntakeItem.item.colorEn,
+                                selectedIntakeItem.item.color
+                              )
+                            ]
                               .filter(Boolean)
                               .join(" / ") || "Pending"}
                           </strong>
@@ -9059,7 +9105,7 @@ function App() {
                           <h3>Clarifications for this item</h3>
                           <ol className="intake-next-question-list">
                             {selectedIntakeItem.questions.map(({ question, questionIndex }) => (
-                              <li key={`${question}-${questionIndex}`}>{question}</li>
+                              <li key={`${question}-${questionIndex}`}>{reviewText(question)}</li>
                             ))}
                           </ol>
                           <button
@@ -9107,7 +9153,8 @@ function App() {
                   ) : null}
                 </aside>
               </div>,
-              document.body
+              document.body,
+              lang
             )}
         </div>
       );
