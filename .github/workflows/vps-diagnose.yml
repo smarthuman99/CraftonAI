@@ -2,17 +2,31 @@ name: Diagnose Crafton VPS routing
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        type: choice
+        default: workspace-assets
+        options: [workspace-assets, routing]
 
 jobs:
   diagnose:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - name: Set up SSH agent
         uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
 
+      - name: Check protected workspace assets and sanitized access history
+        if: inputs.scope == 'workspace-assets'
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -p 22 -H "${{ secrets.VPS_IP }}" >> ~/.ssh/known_hosts
+          ssh "${{ secrets.VPS_USER }}@${{ secrets.VPS_IP }}" 'python3 -' < scripts/check-workspace-assets.py
+
       - name: Inspect static roots and HTTP routing
+        if: inputs.scope == 'routing'
         run: |
           mkdir -p ~/.ssh
           ssh-keyscan -p 22 -H "${{ secrets.VPS_IP }}" >> ~/.ssh/known_hosts
