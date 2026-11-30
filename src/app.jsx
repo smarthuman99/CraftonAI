@@ -9223,6 +9223,7 @@ function App() {
               >
                 <aside
                   className="intake-next-sheet"
+                  lang={lang === "Cn" ? "zh-CN" : "en"}
                   role="dialog"
                   aria-modal="true"
                   aria-labelledby="intake-next-sheet-title"

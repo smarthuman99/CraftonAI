@@ -19551,6 +19551,12 @@ select:focus,
 }
 
 /* Client Order Intake — progressive-disclosure workspace */
+.intake-next-workspace:lang(en),
+.intake-next-sheet:lang(en),
+.intake-evidence-drawer:lang(en) {
+  --intake-display-style: italic;
+}
+
 .intake-next-workspace {
   --intake-cream: #efe7d6;
   --intake-paper: #fbf6ec;
@@ -19562,7 +19568,7 @@ select:focus,
   --intake-line-strong: rgba(74, 53, 37, 0.28);
   width: 100%;
   color: var(--intake-ink);
-  font-family: "Inter", "Noto Sans TC", sans-serif;
+  font-family: var(--font-sans);
 }
 
 .intake-next-workspace button,
@@ -19610,7 +19616,7 @@ select:focus,
 .intake-next-project-switcher > summary small,
 .intake-next-project-switcher > summary > span:last-child {
   color: var(--intake-stone);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.68rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -19671,7 +19677,7 @@ select:focus,
 .intake-next-kicker {
   display: block;
   color: var(--intake-stone);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.68rem;
   font-weight: 600;
   letter-spacing: 0.13em;
@@ -19683,9 +19689,9 @@ select:focus,
   max-width: 920px;
   margin: 7px 0 8px;
   color: var(--intake-ink);
-  font-family: "Fraunces", Georgia, serif;
+  font-family: var(--font-display);
   font-size: clamp(2.2rem, 4.5vw, 4.7rem);
-  font-style: italic;
+  font-style: var(--intake-display-style, normal);
   font-weight: 500;
   letter-spacing: -0.045em;
   line-height: 0.98;
@@ -19718,7 +19724,7 @@ select:focus,
   border-radius: 999px;
   color: #64705e;
   background: rgba(100, 112, 94, 0.07);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.65rem;
   font-weight: 700;
   letter-spacing: 0.07em;
@@ -19742,13 +19748,15 @@ select:focus,
   border-radius: 999px;
   background: var(--intake-walnut);
   color: #fffaf1;
-  font-weight: 750;
-  line-height: 1;
   cursor: pointer;
   transition:
     transform 160ms ease,
     box-shadow 160ms ease,
     background 160ms ease;
+}
+
+:is(.intake-next-workspace, .intake-next-sheet) .intake-next-primary {
+  font: 700 14px/1.4 var(--font-sans);
 }
 
 .intake-next-primary:hover:not(:disabled) {
@@ -19783,7 +19791,7 @@ select:focus,
 }
 
 .intake-next-metrics strong {
-  font-family: "Fraunces", Georgia, serif;
+  font-family: var(--font-display);
   font-size: clamp(1.75rem, 3vw, 2.55rem);
   font-style: italic;
   font-weight: 500;
@@ -19792,7 +19800,7 @@ select:focus,
 
 .intake-next-metrics span {
   color: var(--intake-stone);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.62rem;
   font-weight: 650;
   letter-spacing: 0.11em;
@@ -19820,7 +19828,8 @@ select:focus,
 .intake-next-items-header h3 {
   margin: 4px 0 0;
   color: var(--intake-ink);
-  font-family: "Fraunces", Georgia, serif;
+  font-family: var(--font-display);
+  font-style: var(--intake-display-style, normal);
   font-size: 1.55rem;
   font-weight: 550;
   letter-spacing: -0.025em;
@@ -19828,7 +19837,7 @@ select:focus,
 
 .intake-next-section-title > span {
   color: var(--intake-stone);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.67rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -19866,7 +19875,7 @@ select:focus,
   display: block;
   margin-bottom: 5px;
   color: var(--intake-stone);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.58rem;
   letter-spacing: 0.09em;
 }
@@ -19916,7 +19925,7 @@ select:focus,
   border-radius: 50%;
   background: var(--intake-walnut);
   color: #fffaf1;
-  font-family: "Fraunces", Georgia, serif;
+  font-family: var(--font-display);
   font-size: 1.15rem;
   font-style: italic;
 }
@@ -19956,7 +19965,7 @@ select:focus,
   border-radius: 50%;
   background: var(--intake-walnut);
   color: white;
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.62rem;
 }
 
@@ -19966,7 +19975,7 @@ select:focus,
 }
 
 .intake-next-project-action[class*=" ai-"] .intake-next-action-icon {
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.67rem;
   font-style: normal;
 }
@@ -20045,7 +20054,7 @@ select:focus,
   border-top: 1px solid var(--intake-line);
   border-bottom: 1px solid var(--intake-line);
   color: var(--intake-stone);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.59rem;
   font-weight: 650;
   letter-spacing: 0.1em;
@@ -20102,7 +20111,7 @@ select:focus,
 }
 
 .intake-next-item-identity small {
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.58rem;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -20119,7 +20128,7 @@ select:focus,
   border-radius: 9px;
   background: #e9e1d1;
   color: var(--intake-stone);
-  font-family: "Fraunces", Georgia, serif;
+  font-family: var(--font-display);
   font-style: italic;
 }
 
@@ -20132,7 +20141,7 @@ select:focus,
 }
 
 .intake-next-item-qty {
-  font-family: "Fraunces", Georgia, serif;
+  font-family: var(--font-display);
   font-size: 1.12rem;
   font-style: italic;
 }
@@ -20164,7 +20173,7 @@ select:focus,
 
 .intake-next-item-drawing > small {
   color: var(--intake-stone);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.54rem;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -20187,7 +20196,7 @@ select:focus,
   border-radius: 999px;
   background: transparent;
   color: var(--intake-body);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.58rem;
   font-weight: 750;
   letter-spacing: 0.04em;
@@ -20241,12 +20250,12 @@ select:focus,
 }
 
 .intake-next-disclosures > button strong {
-  font-size: 0.86rem;
+  font: 600 15px/1.5 var(--font-sans);
 }
 
 .intake-next-disclosures > button small {
   color: var(--intake-stone);
-  font-size: 0.7rem;
+  font: 400 13px/1.5 var(--font-sans);
 }
 
 .intake-next-disclosures > button i {
@@ -20287,7 +20296,7 @@ select:focus,
 .intake-next-sheet-specs span,
 .intake-next-sheet-drawing-status span {
   color: var(--intake-stone);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.58rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -20318,7 +20327,7 @@ select:focus,
 
 .intake-next-document-list span {
   color: var(--intake-walnut);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.57rem;
   letter-spacing: 0.06em;
 }
@@ -20420,7 +20429,7 @@ select:focus,
 
 .intake-next-approval-panel > label > span {
   color: var(--intake-stone);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.62rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -20494,6 +20503,7 @@ select:focus,
 }
 
 .intake-next-sheet {
+  font-family: var(--font-sans);
   width: min(560px, 100%);
   height: 100%;
   display: flex;
@@ -20528,9 +20538,9 @@ select:focus,
 
 .intake-next-sheet > header h2 {
   margin: 5px 0 0;
-  font-family: "Fraunces", Georgia, serif;
+  font-family: var(--font-display);
   font-size: clamp(1.55rem, 4vw, 2.35rem);
-  font-style: italic;
+  font-style: var(--intake-display-style, normal);
   font-weight: 500;
   letter-spacing: -0.035em;
   line-height: 1.05;
@@ -20600,7 +20610,7 @@ select:focus,
   top: 14px;
   left: 14px;
   color: var(--intake-walnut);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.62rem;
   font-weight: 700;
 }
@@ -20673,7 +20683,8 @@ select:focus,
 
 .intake-next-sheet-questions h3 {
   margin: 5px 0 0;
-  font-family: "Fraunces", Georgia, serif;
+  font-family: var(--font-display);
+  font-style: var(--intake-display-style, normal);
   font-size: 1.25rem;
   font-weight: 550;
 }
@@ -20813,7 +20824,7 @@ select:focus,
     margin-bottom: 2px;
     display: block;
     color: var(--intake-stone);
-    font-family: "JetBrains Mono", monospace;
+    font-family: var(--font-mono);
     font-size: 0.56rem;
     font-style: normal;
     letter-spacing: 0.08em;
@@ -21791,8 +21802,8 @@ select:focus,
   padding: 20px clamp(16px, 3vw, 32px);
 }
 .intake-order-heading h2 {
-  font-size: clamp(22px, 2vw, 32px);
-  line-height: 1.22;
+  font: var(--intake-display-style, normal) 400 clamp(1.75rem, 2vw, 2.15rem)/1.12 var(--font-display);
+  letter-spacing: 0;
   margin: 4px 0 0;
 }
 .intake-order-heading span,
@@ -21812,17 +21823,23 @@ select:focus,
 .intake-action-body p {
   margin: 5px 0 0;
   color: var(--intake-body);
-  font-size: 15px;
-  line-height: 1.55;
+  font: 400 15px/1.6 var(--font-sans);
 }
 .intake-action-body .intake-action-caption {
   margin: 0;
-  font-weight: 650;
+}
+.intake-order-heading > div > span,
+.intake-action-body .intake-action-caption {
+  font: 500 11px/1.5 var(--font-mono);
+}
+.intake-order-heading > div > span:lang(en),
+.intake-action-body .intake-action-caption:lang(en) {
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
 }
 .intake-action-body h3 {
   margin: 4px 0 0;
-  font-size: clamp(21px, 2vw, 27px);
-  line-height: 1.3;
+  font: var(--intake-display-style, normal) 500 24px/1.3 var(--font-display);
 }
 .intake-next-workspace .intake-organized {
   margin-top: 14px;

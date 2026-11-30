@@ -31,6 +31,7 @@ export default function IntakeReportDialog({
     <dialog
       ref={dialogRef}
       className="intake-evidence-drawer"
+      lang={lang === "Cn" ? "zh-CN" : "en"}
       aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
