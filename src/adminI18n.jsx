@@ -646,6 +646,16 @@ export function intakeReviewText(value, lang, translations = []) {
   const dateChange = text.match(/^Set desired delivery date to (\d{4}[-/]\d{1,2}[-/]\d{1,2}) per client answer\.?$/i);
   if (dateChange) return `已根据客户回复将期望到货日期设为 ${dateChange[1]}。`;
   if (pair?.cn) return pair.cn;
+  const mismatch = text.match(
+    /^(?:(.+?): )?(product|quantity|dimensions|material|optional): draft "(.*?)" differs from source "(.*?)" at source unit (\d+); internal review required\.$/
+  );
+  if (mismatch) {
+    const [, ref, field, draft, source, page] = mismatch;
+    const name = { product: "品名", quantity: "数量", dimensions: "尺寸", material: "材质", optional: "可选属性" }[
+      field
+    ];
+    return `${ref ? ref + " · " : ""}${name}在草稿中为「${draft}」，原文件第 ${page} 页或单元记为「${source}」。`;
+  }
   const itemQuestion = text.match(
     /^Please confirm the (finished dimensions|dimensions|quantity|material and construction specification|material) for (.+)\.$/
   );

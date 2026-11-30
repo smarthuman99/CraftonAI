@@ -8040,6 +8040,22 @@ function App() {
       : [];
     const referenceAssets = [...uploadedAssets, ...catalogueAssets];
     const hasSpecificationEvidence = hasUploadedEvidence || catalogueAssets.length > 0;
+    const heldReviewJobs = [...projectJobs, ...(selectedJob?.pending_source_imports || [])].filter((job) =>
+      job.result_json?.spreadsheet_row_review?.held?.some((entry) => !entry.decision)
+    );
+    const heldReviewTarget = heldReviewJobs.find((job) => job.id === selectedJob?.id) || heldReviewJobs[0];
+    const openEvidenceDestination = (section) => {
+      if (section !== "rows") setIntakeDisclosure(section);
+      window.requestAnimationFrame(() => {
+        const target = document.getElementById(
+          section === "rows" ? `intake-row-review-${heldReviewTarget?.id}` : `intake-review-${section}`
+        );
+        if (!target) return;
+        if (section === "rows") target.parentElement.open = true;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: "center" });
+      });
+    };
 
     const bomRows = bomItems.map((item) => [
       item.typeEn || item.typeCn || item.item_type_en || item.item_type_cn || "-",
@@ -8556,12 +8572,22 @@ function App() {
             key={selectedJob?.id}
             result={safeJsonObject(selectedJob?.result_json, {})}
             lang={lang}
+            hasSourceFile={Boolean(
+              downloadClient && uploadedAssets.some(({ file }) => file?.storage_bucket && file.storage_path)
+            )}
+            hasHeldRows={Boolean(heldReviewTarget)}
+            hasReplyReview={
+              hasClarificationAnalysis &&
+              (Number(clarificationWorkflow.answered_question_count) > 0 ||
+                Boolean(latestClarificationHistory.answers?.some((entry) => String(entry?.answer ?? "").trim())))
+            }
+            awaitingClient={clarificationWorkflow.status === "awaiting_client"}
+            approved={isIntakeApproved}
+            onNavigate={openEvidenceDestination}
           />
-          {[...projectJobs, ...(selectedJob?.pending_source_imports || [])]
-            .filter((job) => job.result_json?.spreadsheet_row_review?.held.some((entry) => !entry.decision))
-            .map((job) => (
-              <SpreadsheetRowReview key={job.id} job={job} command={handleClientProjectCommand} lang={lang} />
-            ))}
+          {heldReviewJobs.map((job) => (
+            <SpreadsheetRowReview key={job.id} job={job} command={handleClientProjectCommand} lang={lang} />
+          ))}
 
           {hasClarificationAnalysis && (
             <section
@@ -8745,6 +8771,7 @@ function App() {
           <section className="intake-next-disclosures" aria-label="Secondary project information">
             <button
               type="button"
+              id="intake-review-source"
               className={intakeDisclosure === "source" ? "active" : ""}
               onClick={() => setIntakeDisclosure((current) => (current === "source" ? "" : "source"))}
               aria-expanded={intakeDisclosure === "source"}
@@ -8845,6 +8872,7 @@ function App() {
               <>
                 <button
                   type="button"
+                  id="intake-review-clarification"
                   className={intakeDisclosure === "clarification" ? "active" : ""}
                   onClick={() => setIntakeDisclosure((current) => (current === "clarification" ? "" : "clarification"))}
                   aria-expanded={intakeDisclosure === "clarification"}
@@ -8915,6 +8943,7 @@ function App() {
 
             <button
               type="button"
+              id="intake-review-approval"
               className={intakeDisclosure === "approval" ? "active" : ""}
               onClick={() => setIntakeDisclosure((current) => (current === "approval" ? "" : "approval"))}
               aria-expanded={intakeDisclosure === "approval"}

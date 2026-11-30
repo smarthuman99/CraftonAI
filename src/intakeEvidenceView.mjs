@@ -19,8 +19,10 @@ export function buildIntakeEvidenceView(result = {}) {
   ];
   const rows = list(gate.items).map((row) => {
     const reviewRows = result.spreadsheet_row_review;
-    const held = reviewRows?.held.find((entry) => entry.index === row.item_index);
-    const index = reviewRows ? reviewRows.accepted_indices.indexOf(row.item_index) : row.item_index;
+    const held = reviewRows?.held?.find((entry) => entry.index === row.item_index);
+    const index = Array.isArray(reviewRows?.accepted_indices)
+      ? reviewRows.accepted_indices.indexOf(row.item_index)
+      : row.item_index;
     const item = held?.item || result.items?.[index] || {};
     const fields = list(row.fields);
     const pendingFields = fields.filter((field) => !supportedStatuses.has(field.status));
@@ -82,4 +84,24 @@ export function evidenceItemLabel(row, lang) {
         ? "未匹配的家具"
         : "Unmatched furniture item")
   );
+}
+
+export function evidenceNextStep(view, { hasHeldRows, hasSourceFile, hasReplyReview, awaitingClient, approved }) {
+  if (hasHeldRows) return "rows";
+  if (approved) return "close";
+  if (awaitingClient && view.routing.route === "client_clarification") return "waiting";
+  if (view.routing.route === "client_clarification") return hasReplyReview ? "clarification" : "approval";
+  if (view.needsReview) {
+    if (hasSourceFile) return "source";
+    if (view.pendingRows.length) return "records";
+    if (
+      view.review.status === "failed" ||
+      view.projectRisks.length ||
+      view.findings.length ||
+      view.failures.length ||
+      view.questions.length
+    )
+      return "notes";
+  }
+  return "approval";
 }

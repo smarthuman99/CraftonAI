@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildIntakeEvidenceView, evidenceItemLabel } from "./intakeEvidenceView.mjs";
+import { buildIntakeEvidenceView, evidenceItemLabel, evidenceNextStep } from "./intakeEvidenceView.mjs";
 
 const field = (status, name = "material") => ({ field: name, value: "Oak", status });
 function fixture() {
@@ -156,4 +156,29 @@ test("older results without a final gate do not invent a completed review", () =
   assert.equal(buildIntakeEvidenceView(null), null);
   assert.equal(buildIntakeEvidenceView({}), null);
   assert.equal(buildIntakeEvidenceView({ evidence_gate: { initial: {} } }), null);
+});
+
+test("the next step leads to an available workflow or a specific read-only record", () => {
+  const result = fixture();
+  const next = (context = {}) => evidenceNextStep(buildIntakeEvidenceView(result), context);
+  assert.equal(next(), "approval");
+  result.items[0].review_conflicts = ["Check product name"];
+  assert.equal(next(), "records");
+  assert.equal(next({ hasSourceFile: true }), "source");
+  result.review_routing.route = "client_clarification";
+  assert.equal(next({ hasSourceFile: true }), "approval");
+  assert.equal(next({ hasReplyReview: true }), "clarification");
+  assert.equal(next({ hasReplyReview: true, awaitingClient: true }), "waiting");
+  assert.equal(next({ approved: true }), "close");
+  assert.equal(next({ hasHeldRows: true, approved: true }), "rows");
+  result.items[0].review_conflicts = [];
+  result.review_routing.route = "internal_review";
+  result.risk_review.status = "failed";
+  assert.equal(next(), "notes");
+});
+
+test("older spreadsheet reviews can omit held or accepted row lists", () => {
+  const result = fixture();
+  result.spreadsheet_row_review = {};
+  assert.equal(evidenceItemLabel(buildIntakeEvidenceView(result).rows[0], "Cn"), "OF01 · 办公椅");
 });

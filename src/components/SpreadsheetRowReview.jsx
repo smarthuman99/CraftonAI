@@ -124,7 +124,7 @@ export default function SpreadsheetRowReview({ job, command, lang }) {
   const file = Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
   return (
     <details className="intake-evidence-notice">
-      <summary>
+      <summary id={`intake-row-review-${job.id}`}>
         <strong>
           {lang === "Cn" ? "来源行待核对" : "Source rows awaiting review"} · {pending.length}
         </strong>{" "}
