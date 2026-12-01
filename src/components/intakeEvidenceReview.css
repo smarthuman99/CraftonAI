@@ -340,6 +340,11 @@
   color: #655745;
   font-size: 13px;
 }
+.order-question-item {
+  display: block;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
 .reply-review-answers {
   margin: 0;
 }

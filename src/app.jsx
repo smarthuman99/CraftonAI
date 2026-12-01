@@ -44,6 +44,7 @@ import {
 } from "./intakeReplyReview.mjs";
 import { intakeNextStep, intakeBomSpec, bomSpecColumns, bomSignature } from "./intakeNextStep.mjs";
 import IntakeReplyReview from "./components/IntakeReplyReview";
+import { customerItemRef, intakeFurnitureName, mentionsCustomerRef } from "./intakeItemIdentity.mjs";
 import { readCustomerDelivery, customerDeliveryLabel } from "../shared/intakeDelivery.mjs";
 import { screenClientQuestions } from "../shared/intakeQuestionCheck.mjs";
 const IntakeEvidenceReview = deferredWorkspace(() => import("./components/IntakeEvidenceReview"));
@@ -687,6 +688,7 @@ const normalizeReviewJob = (job = {}) => {
       notesCn: item.notes_cn || item.notesCn || "",
       notesEn: item.notes_en || item.notesEn || item.note || "",
       itemRef: item.item_ref || item.itemRef || "",
+      customerModel: customerItemRef(item),
       requirementStatus: item.requirement_status || item.requirementStatus || "",
       quantityReconciliation: item.quantity_reconciliation || item.quantityReconciliation || null,
       variantOptions: item.variant_options || item.variantOptions || [],
@@ -781,7 +783,7 @@ const mergeNormalizedProjectJobs = (jobs = [], preferredJobId = "", projectKey =
 
   normalizedJobs.forEach((job) => {
     (job.items || []).forEach((item, itemIndex) => {
-      const key = getReviewItemMergeKey(item) || `${job.id}-item-${itemIndex}`;
+      const key = JSON.stringify([getReviewItemMergeKey(item) || `${job.id}-item-${itemIndex}`, item.customerModel]);
       const quantity = Number(item.qty || item.quantity || 0);
       const existing = itemMap.get(key);
       if (existing) {
@@ -5856,6 +5858,9 @@ function App() {
     items: (draft.items || []).map((item, idx) => ({
       id: item.id || `DRAFT-ITEM-${idx + 1}`,
       typeCn: item.typeCn || item.typeEn || "客户提交定制产品",
+      itemRef: item.itemRef || "",
+      customerModel: customerItemRef(item),
+      sku: item.sku || "",
       typeEn: item.typeEn || item.typeCn || "Submitted Bespoke Item",
       qty: Number(item.qty || 0),
       qtyDisplay: item.qtyDisplay || String(item.qty || ""),
@@ -8251,6 +8256,7 @@ function App() {
       "furniture"
     ]);
     const getQuestionMatchScore = (question, item) => {
+      if (mentionsCustomerRef(question, customerItemRef(item))) return 200;
       const normalizedQuestion = normalizeIntakeQuestion(question);
       const itemNames = [
         item.typeEn,
@@ -8288,8 +8294,9 @@ function App() {
       const drawingUrl = isManufacturingDrawing(drawing)
         ? drawing.formalUrl || drawing.url
         : drawing.draftUrl || drawing.url;
-      const key = String(item.id || item.sku || item.skuCode || `${item.typeEn || item.typeCn || "item"}-${index}`);
-      return { item, index, key, drawing, drawingUrl };
+      const model = customerItemRef(item);
+      const key = JSON.stringify([item.id || item.sku || item.skuCode || index, model]);
+      return { item, index, key, model, drawing, drawingUrl };
     });
     const drawingStatusLabel = (drawing) => {
       if (drawing.specificationReviewRequired)
@@ -8389,12 +8396,7 @@ function App() {
         ) || fallback
       );
     };
-    const itemDisplayName = (item, index) =>
-      displayItemField(
-        item.typeCn || item.item_type_cn,
-        item.typeEn || item.item_type_en,
-        `Furniture item ${index + 1}`
-      );
+    const itemDisplayName = (item, index) => intakeFurnitureName(item, index, lang);
     const itemDisplayMaterial = (item) =>
       displayItemField(item.materialCn || item.material_cn, item.materialEn || item.material_en, "Material to confirm");
     const questionSources = projectJobs.map((job) => {
@@ -8409,7 +8411,9 @@ function App() {
       }));
       for (const record of enrichedIntakeItems) {
         if (projectJobs.length > 1 && !record.item.sourceJobIds?.includes(job.id)) continue;
-        const index = orderDraft.items.findIndex((item) => item.id === record.item.id);
+        const index = orderDraft.items.findIndex(
+          (item) => item.id === record.item.id && item.customerModel === record.model
+        );
         if (index < 0) continue;
         for (const { question, questionIndex } of record.questions) {
           if (
@@ -8434,6 +8438,7 @@ function App() {
       }
       return {
         job,
+        items: orderDraft.items,
         file: getIntakeFileFromJob(job),
         candidates,
         view: buildOrderQuestions(job, candidates, projectJobs)
@@ -8845,22 +8850,16 @@ function App() {
                   {filteredIntakeItems.length ? (
                     <div className="intake-next-items-table">
                       <div className="intake-next-items-labels" aria-hidden="true">
-                        <span>Item</span>
+                        <span>{label("客户型号 / 家具", "Client model / furniture")}</span>
                         <span>Qty</span>
                         <span>Specification</span>
                         <span>Drawing</span>
                         <span>{label("详情", "Details")}</span>
                       </div>
                       {filteredIntakeItems.map((record) => {
-                        const { item, index, drawing, drawingUrl, actionCount } = record;
+                        const { item, index, model, drawing, drawingUrl, actionCount } = record;
                         const itemImageUrl = item.imageUrl || item.image_url || "";
                         const itemName = itemDisplayName(item, index);
-                        const itemCode =
-                          item.sku ||
-                          item.skuCode ||
-                          item.itemNo ||
-                          item.id ||
-                          `ITEM ${String(index + 1).padStart(2, "0")}`;
                         const material = itemDisplayMaterial(item);
                         const dimensions =
                           item.dimensionsText ||
@@ -8887,8 +8886,19 @@ function App() {
                                 )}
                               </div>
                               <div>
-                                <strong>{itemName}</strong>
-                                <small translate="no">{itemCode}</small>
+                                <strong>
+                                  {model && (
+                                    <>
+                                      <bdi translate="no">{model}</bdi> ·{" "}
+                                    </>
+                                  )}
+                                  {itemName}
+                                </strong>
+                                {item.sku && (
+                                  <small>
+                                    Crafton SKU · <bdi translate="no">{item.sku}</bdi>
+                                  </small>
+                                )}
                               </div>
                             </div>
                             <div className="intake-next-item-qty" data-label="Qty">
@@ -9192,6 +9202,24 @@ function App() {
                         )}
                       </div>
                       <div className="intake-next-sheet-specs">
+                        <div>
+                          <span>{label("客户型号", "Client model")}</span>
+                          <strong>
+                            {selectedIntakeItem.model ? (
+                              <bdi translate="no">{selectedIntakeItem.model}</bdi>
+                            ) : (
+                              label("未提供", "Not provided")
+                            )}
+                          </strong>
+                        </div>
+                        {selectedIntakeItem.item.sku && (
+                          <div>
+                            <span>Crafton SKU</span>
+                            <strong>
+                              <bdi translate="no">{selectedIntakeItem.item.sku}</bdi>
+                            </strong>
+                          </div>
+                        )}
                         <div>
                           <span>Quantity</span>
                           <strong>

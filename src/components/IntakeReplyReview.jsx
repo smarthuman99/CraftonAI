@@ -4,6 +4,7 @@ import IntakeReportDialog from "./IntakeReportDialog";
 import IntakeSourceFilename from "./IntakeSourceFilename";
 import { intakeReviewText } from "../adminI18n";
 import { questionKey } from "../intakeReplyReview.mjs";
+import { customerItemRef, intakeFurnitureName, questionItemIndex } from "../intakeItemIdentity.mjs";
 import { screenClientQuestions } from "../../shared/intakeQuestionCheck.mjs";
 
 export const stageCopy = {
@@ -31,7 +32,7 @@ export default function IntakeReplyReview({
 }) {
   const cn = lang === "Cn";
   const t = (zh, en) => (cn ? zh : en);
-  const { job, view, file } = source;
+  const { job, view, file, items = job.result_json?.items || [] } = source;
   const { stage, entries, record, workflow } = view;
   const display = (value, translations = view.translations) => intakeReviewText(value, lang, translations);
   const [checked, setChecked] = useState([]);
@@ -131,13 +132,27 @@ export default function IntakeReplyReview({
       setBusy(false);
     }
   }
-  const question = (row, translations) => (
-    <>
-      {row.item_id && <small className="order-question-item">{row.item_id} · </small>}
-      {display(row.question, translations)}
-      {row.follow_up_note && <small className="order-question-followup">{row.follow_up_note}</small>}
-    </>
-  );
+  const question = (row, translations) => {
+    const index = questionItemIndex(row, items);
+    const item = items[index];
+    const model = item && customerItemRef(item);
+    return (
+      <>
+        {item && (
+          <small className="order-question-item">
+            {model && (
+              <>
+                {t("客户型号", "Client model")} <bdi translate="no">{model}</bdi> ·{" "}
+              </>
+            )}
+            {intakeFurnitureName(item, index, lang)}
+          </small>
+        )}
+        {display(row.question, translations)}
+        {row.follow_up_note && <small className="order-question-followup">{row.follow_up_note}</small>}
+      </>
+    );
+  };
   const pair = (row, translations) => (
     <div key={row.id || row.key || row.question}>
       <dt>{question(row, translations)}</dt>
@@ -370,7 +385,7 @@ export default function IntakeReplyReview({
             <ul>
               {view.excluded.map((r, i) => (
                 <li key={i}>
-                  {display(r.question)} · {excludedLabels[r.reason]}
+                  {question(r)} · {excludedLabels[r.reason]}
                 </li>
               ))}
             </ul>,
