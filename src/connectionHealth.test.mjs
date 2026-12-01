@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createClient } from "@supabase/supabase-js";
+import { AuthClient } from "@supabase/supabase-js";
 import { observeSessionFetch, readServiceResponse } from "./connectionHealth.mjs";
 import { getVerifiedBrowserUser } from "./portalPerformance.mjs";
 import { callWorkflowAi } from "./components/workflowAiClient.js";
@@ -29,14 +29,17 @@ test("installed Auth SDK recovers its own interrupted refresh and persists the r
     },
     (event) => notices.push(event)
   );
-  const client = createClient(base, "test-public-key", {
-    global: { fetch },
-    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+  const auth = new AuthClient({
+    url: base + "/auth/v1",
+    fetch,
+    persistSession: false,
+    autoRefreshToken: false,
+    detectSessionInUrl: false
   });
-  const { data, error } = await client.auth.refreshSession({ refresh_token: "old-fixture" });
+  const { data, error } = await auth.refreshSession({ refresh_token: "old-fixture" });
   assert.equal(error, null);
   assert.equal(data.session.user.id, body.sub);
-  assert.equal((await client.auth.getSession()).data.session.refresh_token, session.refresh_token);
+  assert.equal((await auth.getSession()).data.session.refresh_token, session.refresh_token);
   assert.equal(requests, 2);
   assert.deepEqual(notices, [
     { failed: true, status: 503 },
