@@ -5,7 +5,7 @@ import { archiveRfqExport, downloadRfqBlob, readArchivedRfqFile } from "./rfqArc
 import { isImageReference, resolveRfqReference } from "../../shared/rfqReferences.mjs";
 import { rfqReviewWarnings } from "../../shared/rfqValidation.mjs";
 
-const AI_API_URL = import.meta.env.VITE_AI_SUPPORT_API_URL || "/api/ai-support-chat";
+import { callWorkflowAi } from "./workflowAiClient.js";
 
 function futureInput(days = 7) {
   const date = new Date(Date.now() + days * 86400000);
@@ -246,7 +246,7 @@ export default function AiRfqWorkspace({
 
   useEffect(() => {
     let active = true;
-    post(AI_API_URL, { action: "rfq_dispatch_status" })
+    post({ action: "rfq_dispatch_status" })
       .then((result) => {
         if (active) setDispatchService(result);
       })
@@ -258,23 +258,10 @@ export default function AiRfqWorkspace({
     };
   }, [project.id]);
 
-  async function token() {
-    const { data, error } = await supabaseClient.auth.getSession();
-    if (error || !data?.session?.access_token) {
-      throw new Error(t("Your staff login has expired. Sign in again.", "管理员登录已过期，请重新登录。"));
-    }
-    return data.session.access_token;
-  }
-
-  async function post(url, body) {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${await token()}` },
-      body: JSON.stringify(body)
+  function post(body) {
+    return callWorkflowAi(supabaseClient, body, {
+      loginMessage: t("Your staff login has expired. Sign in again.", "管理员登录已过期，请重新登录。")
     });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `${response.status} ${response.statusText}`);
-    return payload;
   }
 
   function context() {
@@ -303,7 +290,7 @@ export default function AiRfqWorkspace({
     setBusy("generate");
     setMessage("");
     try {
-      const result = await post(AI_API_URL, { action: "generate_rfq", context: context() });
+      const result = await post({ action: "generate_rfq", context: context() });
       const targetSupplierIds = targetBatch?.supplier_ids?.length ? targetBatch.supplier_ids : suggestedSupplierIds;
       const due = targetBatch?.due_at ? new Date(targetBatch.due_at) : null;
       if (due) due.setMinutes(due.getMinutes() - due.getTimezoneOffset());
@@ -530,7 +517,7 @@ export default function AiRfqWorkspace({
     setMessage("");
     try {
       const batch = projectBatches.find((row) => row.id === activeBatchId) || { id: activeBatchId, rfq_code: "RFQ" };
-      const receipt = await post(AI_API_URL, {
+      const receipt = await post({
         action: "dispatch_rfq",
         projectId: project.id,
         rfqCode: batch.rfq_code,

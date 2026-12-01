@@ -92,6 +92,27 @@ try {
     });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.getByLabel("unsaved note").fill("Preserve this draft");
+    if (scenario === "normal") {
+      await page.evaluate(() => {
+        Promise.reject(new TypeError("Failed to fetch"));
+      });
+      const notice = page.locator("#crafton-connection-notice");
+      await notice.waitFor();
+      await page.evaluate(() => {
+        Promise.reject(new TypeError("Failed to fetch"));
+      });
+      await notice.getByRole("button").click();
+      assert.equal(await page.locator("#crafton-error-overlay").count(), 0);
+      assert.equal(await page.getByLabel("unsaved note").inputValue(), "Preserve this draft");
+      await page.evaluate(() =>
+        window.dispatchEvent(new CustomEvent("crafton:connection", { detail: { scope: "auth" } }))
+      );
+      await notice.waitFor();
+      await page.evaluate(() =>
+        window.dispatchEvent(new CustomEvent("crafton:connection", { detail: { scope: "auth", resolved: true } }))
+      );
+      await notice.waitFor({ state: "detached" });
+    }
     await page.getByRole("button", { name: "Open project", exact: true }).click();
     if (scenario === "expired") {
       await page.getByRole("link", { name: "Re-enter preview password", exact: true }).waitFor();
@@ -107,12 +128,10 @@ try {
       await page.getByRole("button", { name: "Refresh page", exact: true }).waitFor();
     } else {
       await page.getByText("Project loaded", { exact: false }).waitFor();
-      const colors = await page
-        .locator(".test-panel")
-        .evaluate((el) => ({
-          foreground: getComputedStyle(el).color,
-          background: getComputedStyle(el.querySelector(".test-secondary")).backgroundColor
-        }));
+      const colors = await page.locator(".test-panel").evaluate((el) => ({
+        foreground: getComputedStyle(el).color,
+        background: getComputedStyle(el.querySelector(".test-secondary")).backgroundColor
+      }));
       assert.deepEqual(colors, { foreground: "rgb(31, 42, 53)", background: "rgb(61, 72, 83)" });
     }
     if (scenario === "transient") assert.equal(failed.size, 2, "Test both independent failed CSS chunks");

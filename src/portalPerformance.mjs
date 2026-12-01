@@ -1,3 +1,5 @@
+import { sessionUnavailable } from "./connectionHealth.mjs";
+
 // These caches live only in memory. Never persist private URLs or session tokens.
 const verifiedUsers = new WeakMap();
 
@@ -6,6 +8,7 @@ export async function getVerifiedBrowserUser(client) {
   const token = sessionData?.session?.access_token;
   if (error || !token) {
     verifiedUsers.delete(client);
+    if (error && !sessionUnavailable(error)) throw error;
     return null;
   }
   const cached = verifiedUsers.get(client);
@@ -17,8 +20,9 @@ export async function getVerifiedBrowserUser(client) {
       if (userError) throw userError;
       return data?.user || null;
     })
-    .catch(() => {
+    .catch((error) => {
       if (verifiedUsers.get(client) === entry) verifiedUsers.delete(client);
+      if (!sessionUnavailable(error)) throw error;
       return null;
     });
   verifiedUsers.set(client, entry);

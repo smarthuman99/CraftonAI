@@ -5,6 +5,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { createClient } from "@supabase/supabase-js";
+import { observeSessionFetch, readServiceResponse, temporaryReadFailure } from "./connectionHealth.mjs";
 import * as tus from "tus-js-client";
 import mockData from "./mockData";
 import { customerServiceError, customerServiceText } from "./customerServiceCopy.js";
@@ -222,9 +223,26 @@ const savedKey = getSupabaseKey();
 let supabaseClient = null;
 let supabaseClientCacheKey = "";
 
+function connectionNotice(scope, resolved = false) {
+  window.dispatchEvent(new window.CustomEvent("crafton:connection", { detail: { scope, resolved } }));
+}
+
+function createBrowserClient(url, key) {
+  const fetch = observeSessionFetch(
+    url,
+    (...args) => window.fetch(...args),
+    ({ failed, status }) => {
+      if (failed)
+        console.warn("[Crafton] Auth session refresh interrupted", { status, online: window.navigator.onLine });
+      connectionNotice("auth", !failed);
+    }
+  );
+  return window.supabase.createClient(url, key, { global: { fetch } });
+}
+
 if (savedUrl && savedKey && window.supabase) {
   try {
-    supabaseClient = window.supabase.createClient(savedUrl, savedKey);
+    supabaseClient = createBrowserClient(savedUrl, savedKey);
     supabaseClientCacheKey = `${savedUrl}::${savedKey}`;
   } catch (err) {
     console.error("Supabase initialization error:", err);
@@ -243,13 +261,13 @@ const getSupabaseBrowserClient = (urlOverride = "", keyOverride = "") => {
 
   if (supabaseClient && supabaseClientCacheKey !== cacheKey) {
     try {
-      supabaseClient.removeAllChannels?.();
+      supabaseClient.removeAllChannels?.().catch((err) => console.warn("Realtime cleanup failed:", err));
     } catch (err) {
       console.warn("Previous Supabase realtime channels were not fully cleared:", err.message || err);
     }
   }
 
-  supabaseClient = window.supabase.createClient(url, key);
+  supabaseClient = createBrowserClient(url, key);
   supabaseClientCacheKey = cacheKey;
   return supabaseClient;
 };
@@ -1098,6 +1116,9 @@ function App() {
   const [setFurnitureCategory, setSetFurnitureCategory] = useState("sofa");
   const [setFurnitureProduct, setSetFurnitureProduct] = useState("");
   const [lang, setLang] = useState("Cn"); // Language: "Cn" or "En"
+  useEffect(() => {
+    document.documentElement.lang = lang === "Cn" ? "zh-HK" : "en";
+  }, [lang]);
   const [marketingTab, setMarketingTab] = useState("Overview"); // "Overview", "CaseStudies", "OurStory", "Contact"
   const [contactMessage, setContactMessage] = useState("");
   const [clientPortalTab, setClientPortalTab] = useState("Tracker"); // "Tracker", "Intake"
@@ -1253,6 +1274,7 @@ function App() {
   const trackingAuthPromptedRef = useRef(false);
   const portalOwnerIdRef = useRef("");
   const portalEpochRef = useRef(0);
+  const interruptedWorkspaceRead = useRef(false);
   const portalRefreshRef = useRef(createRefreshQueue());
   const previewCacheRef = useRef(createSignedPreviewCache());
   const reviewDataVersionRef = useRef(0);
@@ -1641,6 +1663,7 @@ function App() {
 
   const resetClientPortalAccountData = () => {
     portalEpochRef.current += 1;
+    interruptedWorkspaceRead.current = false;
     portalRefreshRef.current = createRefreshQueue();
     previewCacheRef.current = createSignedPreviewCache();
     reviewDataVersionRef.current += 1;
@@ -1831,7 +1854,7 @@ function App() {
       .slice(-100);
     const storagePath = `${supabaseUser.id}/item-references/${jobId}/${Number(itemIndex) + 1}-${Date.now()}-${safeName}`;
     let uploaded = false;
-    let linked = false;
+    let linkRequested = false;
 
     try {
       const uploadResult = await withTimeout(
@@ -1851,6 +1874,7 @@ function App() {
       const accessToken = sessionData?.session?.access_token;
       if (!accessToken) throw new Error("Your sign-in session expired. Please sign in again.");
 
+      linkRequested = true;
       const response = await withTimeout(
         fetch(AI_SUPPORT_API_URL, {
           method: "POST",
@@ -1871,16 +1895,15 @@ function App() {
         INTAKE_DB_TIMEOUT_MS,
         "The item reference could not be linked in time. Please try again."
       );
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || "The item reference could not be saved.");
-      linked = true;
+      const payload = await readServiceResponse(response);
 
       await loadPrequoteWorkspace({ background: true }).catch((reloadError) => {
         console.warn("The item reference was saved, but the project view could not be refreshed:", reloadError);
       });
       return payload;
     } catch (error) {
-      if (uploaded && !linked) {
+      // A lost acknowledgement can follow a successful database write.
+      if (uploaded && (!linkRequested || [400, 401, 403, 404, 409, 413, 415, 422].includes(error?.status))) {
         client.storage
           .from("intake-files")
           .remove([storagePath])
@@ -2215,14 +2238,7 @@ function App() {
       clearTimeout(timeoutId);
     }
 
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const error = new Error(payload.error || "Crafton customer service is temporarily unavailable.");
-      error.requestId = payload.requestId;
-      throw error;
-    }
-
-    return payload;
+    return readServiceResponse(response);
   };
 
   const handleSupportSend = async (e) => {
@@ -4786,7 +4802,9 @@ function App() {
   const [dbUrl, setDbUrl] = useState(savedUrl);
   const [dbKey, setDbKey] = useState(savedKey);
   const [showDbConfig, setShowDbConfig] = useState(false);
-  const [dbConnected, setDbConnected] = useState(!!supabaseClient);
+  const [dbReachable, setDbConnected] = useState(!!supabaseClient);
+  // Production uses remote records and permission checks during outages as well.
+  const dbConnected = isSupabaseConfiguredByEnv || dbReachable;
   const [dbLoading, setDbLoading] = useState(false);
   const [dbError, setDbError] = useState("");
 
@@ -5125,14 +5143,8 @@ function App() {
               .limit(1);
 
             if (portalEpochRef.current !== epoch) return;
-            if (
-              specsErr ||
-              paymentsErr ||
-              !specsCheck ||
-              specsCheck.length === 0 ||
-              !paymentsCheck ||
-              paymentsCheck.length === 0
-            ) {
+            if (specsErr || paymentsErr) throw specsErr || paymentsErr;
+            if (!specsCheck || specsCheck.length === 0 || !paymentsCheck || paymentsCheck.length === 0) {
               console.log(
                 "Project CRAFT-202605-01 exists, but specifications or payments are empty. Skipping demo auto-seed for authenticated client."
               );
@@ -5328,7 +5340,7 @@ function App() {
               client.from("agent_thought_logs").select("*").eq("project_id", dbProject.id)
             ]);
             if (portalEpochRef.current !== epoch) return;
-            for (const result of [items, payments, thoughts]) if (result.error) throw result.error;
+            for (const result of [items, payments, logs, thoughts]) if (result.error) throw result.error;
             const itemsData = items.data;
             const paymentsData = payments.data;
             const logsData = logs.data;
@@ -5455,6 +5467,7 @@ function App() {
           if (portalEpochRef.current !== epoch) return;
           setDbError(err.message || "Failed to query. Please verify connection credentials.");
           setDbConnected(false);
+          connectionNotice("read");
           if (shouldThrow) throw err;
         } finally {
           if (portalEpochRef.current === epoch) setDbLoading(false);
@@ -5604,8 +5617,7 @@ function App() {
   };
 
   const isMissingSupabaseTableError = (error) => {
-    const message = `${error?.code || ""} ${error?.message || ""}`.toLowerCase();
-    return message.includes("42p01") || message.includes("does not exist") || message.includes("schema cache");
+    return ["42P01", "PGRST205"].includes(error?.code);
   };
 
   const resetAdminOperationalData = () => {
@@ -5682,18 +5694,23 @@ function App() {
         ];
 
         const missingTables = [];
+        const failedTables = [];
         await Promise.all(
           tableSpecs.map(async (spec) => {
             let result = await queryOptionalAdminTable(context.client, spec.key, { select: spec.select || "*" });
-            if (result.error && spec.select && spec.select !== "*") {
+            if (result.error?.code === "PGRST200" && spec.select && spec.select !== "*") {
               result = await queryOptionalAdminTable(context.client, spec.key, { select: "*" });
             }
             if (current()) spec.setter(result.rows);
             if (result.missing) missingTables.push(spec.key);
+            if (result.error) failedTables.push(spec.key);
           })
         );
 
-        if (current()) setAdminDataStatus({ loaded: true, missingTables });
+        if (current()) {
+          setAdminDataStatus({ loaded: !failedTables.length, missingTables, failedTables });
+          if (failedTables.length) connectionNotice("read");
+        }
       },
       { invalidate: options.invalidate !== false }
     );
@@ -5707,7 +5724,18 @@ function App() {
       async () => {
         const blocking = !prequoteWorkspaceLoadedRef.current && !options.background;
         if (blocking) setClientProjectsLoading(true);
-        const context = await getPortalSupabaseContext({ requireAuth: false });
+        let context;
+        try {
+          context = await getPortalSupabaseContext({ requireAuth: false });
+        } catch (error) {
+          if (current()) {
+            setClientProjectsLoading(false);
+            setAdminAccessStatus("error");
+            interruptedWorkspaceRead.current = temporaryReadFailure(error);
+            connectionNotice("read");
+          }
+          throw error;
+        }
         if (!current()) return;
         if (!context?.client) {
           const localJobs = getLocalReviewJobs();
@@ -5731,6 +5759,7 @@ function App() {
           setIntakeReviewJobs([]);
         }
         let publishedReviewRows = null;
+        let incomplete = false;
         try {
           await readPortalWorkspace({
             client,
@@ -5767,17 +5796,25 @@ function App() {
             },
             onReviewError: (error) => {
               if (!current()) return;
+              if (temporaryReadFailure(error)) incomplete = true;
               setAdminAccessStatus("error");
               console.warn("Review workspace could not be refreshed:", error.message || error);
             },
-            onProgressError: (error) =>
-              console.warn("Project progress could not be refreshed:", error.message || error),
+            onProgressError: (error) => {
+              if (temporaryReadFailure(error)) incomplete = true;
+              console.warn("Project progress could not be refreshed:", error.message || error);
+            },
             onTiming: (phase, milliseconds) => console.info(`[Crafton performance] ${phase}: ${milliseconds} ms`),
             loadDrawings: (projectId) => callWorkflowAi(client, { action: "project_shop_drawings", projectId })
           });
+          if (current()) interruptedWorkspaceRead.current = incomplete;
         } catch (error) {
           console.warn("Pre-quote workspace could not be loaded:", error.message || error);
-          if (current() && !prequoteWorkspaceLoadedRef.current) setClientProjectJobs([]);
+          if (current()) {
+            interruptedWorkspaceRead.current = temporaryReadFailure(error);
+            connectionNotice("read");
+            if (!prequoteWorkspaceLoadedRef.current) setClientProjectJobs([]);
+          }
         } finally {
           if (current()) setClientProjectsLoading(false);
         }
@@ -6530,6 +6567,36 @@ function App() {
     loadPrequoteWorkspace,
     loadAdminOperationalData
   };
+  useEffect(() => {
+    if (!supabaseSessionUser?.id) return undefined;
+    let timer;
+    const recoverRead = () => {
+      if (!interruptedWorkspaceRead.current || timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!interruptedWorkspaceRead.current) return;
+        interruptedWorkspaceRead.current = false;
+        realtimeLoadersRef.current
+          .loadPrequoteWorkspace({ background: true })
+          .catch((error) => console.warn("Workspace reconnect read failed:", error));
+      }, 0);
+    };
+    const authEvent = (event) => {
+      if (event.detail.scope === "auth" && event.detail.resolved) recoverRead();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") recoverRead();
+    };
+    window.addEventListener("online", recoverRead);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("crafton:connection", authEvent);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("online", recoverRead);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("crafton:connection", authEvent);
+    };
+  }, [supabaseSessionUser?.id, dbUrl, dbKey]);
   useEffect(() => {
     if (!dbConnected || !supabaseSessionUser?.id) return undefined;
     const client = getSupabaseBrowserClient();
@@ -7831,9 +7898,13 @@ function App() {
   };
 
   const getAdminTableMissingText = (tableName) =>
-    adminDataStatus.missingTables.includes(tableName)
-      ? `${tableName} 表尚未创建，请先运行 Supabase migration。`
-      : `${tableName} 表暂时没有当前项目记录。`;
+    adminDataStatus.failedTables?.includes(tableName)
+      ? lang === "Cn"
+        ? "資料未能載入，請重新檢查連線及存取權限。"
+        : "Data could not be loaded. Check your connection and access."
+      : adminDataStatus.missingTables.includes(tableName)
+        ? `${tableName} 表尚未创建，请先运行 Supabase migration。`
+        : `${tableName} 表暂时没有当前项目记录。`;
 
   const getWorkflowEventsForStage = (stageId) =>
     adminWorkflowEvents.filter((event) => String(event.stage_id || event.stage || "").toUpperCase() === stageId);
@@ -9871,7 +9942,7 @@ function App() {
                   adminSupplierQuotes.length,
                   adminSupplierQuotes.length ? "good" : "warn"
                 )}
-                {renderAdminMetric("Source", dbConnected ? "Supabase" : "Disconnected", dbConnected ? "good" : "warn")}
+                {renderAdminMetric("Source", dbReachable ? "Supabase" : "Disconnected", dbReachable ? "good" : "warn")}
               </div>
               {rfqRows.length
                 ? renderAdminMiniTable(["RFQ", "Status", "Suppliers", "Created", "Due"], rfqRows)
@@ -10340,8 +10411,7 @@ function App() {
           confirmName: adminProjectDeleteConfirmation.trim()
         })
       });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || "The project could not be updated.");
+      await readServiceResponse(response);
 
       if (dialog.action === "delete" || ["abandon", "archive"].includes(dialog.action)) {
         setAdminWorkspaceMode("overview");
@@ -10576,7 +10646,17 @@ function App() {
             </div>
             <div className="admin-portfolio-live">
               <span aria-hidden="true"></span>
-              <strong>{dbConnected ? "Supabase live" : lang === "Cn" ? "本地预览资料" : "Local preview data"}</strong>
+              <strong>
+                {dbReachable
+                  ? "Supabase live"
+                  : dbConnected
+                    ? lang === "Cn"
+                      ? "連線未確認"
+                      : "Connection unconfirmed"
+                    : lang === "Cn"
+                      ? "本地预览资料"
+                      : "Local preview data"}
+              </strong>
               <small>{lang === "Cn" ? "刚刚同步" : "Synced just now"}</small>
             </div>
           </header>
@@ -12502,7 +12582,7 @@ function App() {
         onSignOut={handleAuthLogout}
       />
 
-      {dbError && !dbConnected && import.meta.env.DEV && (
+      {dbError && !dbReachable && import.meta.env.DEV && (
         <div
           className="animate-fade-in"
           style={{

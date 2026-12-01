@@ -9,6 +9,40 @@
     <!-- Global Error Trapper to prevent and debug blank white screen -->
     <script>
       (function() {
+        function connectionNotice(scope, resolved) {
+          if (!document.body) {
+            window.addEventListener('DOMContentLoaded', function() { connectionNotice(scope, resolved); }, { once: true });
+            return;
+          }
+          var notice = document.getElementById('crafton-connection-notice');
+          if (resolved) {
+            if (notice && notice.dataset.scope === scope) notice.remove();
+            return;
+          }
+          if (notice && (notice.dataset.scope === scope || scope === 'request')) return;
+          if (notice) notice.remove();
+          var cn = document.documentElement.lang !== 'en';
+          notice = document.createElement('aside');
+          notice.id = 'crafton-connection-notice';
+          notice.dataset.scope = scope;
+          notice.setAttribute('role', 'status');
+          notice.style.cssText = 'position:fixed;bottom:1rem;right:1rem;max-width:min(28rem,calc(100vw - 2rem));box-sizing:border-box;z-index:99999;display:flex;align-items:center;gap:1rem;padding:.8rem 1rem;background:#fbf6ed;color:#463426;border:1px solid #cbbda9;border-radius:.6rem;box-shadow:0 3px 14px #30231621;font:normal .9rem/1.5 sans-serif';
+          var label = document.createElement('span');
+          label.textContent = scope === 'auth'
+            ? (cn ? '帳戶連線暫時中斷，正在等候重新連線。' : 'Account connection interrupted. Waiting to reconnect.')
+            : (cn ? '部分資料暫時未能載入。如剛提交變更，請先核對儲存狀態。' : 'Some data could not be loaded. If you just submitted changes, check their status.');
+          var dismiss = document.createElement('button');
+          dismiss.type = 'button';
+          dismiss.textContent = cn ? '關閉' : 'Dismiss';
+          dismiss.style.cssText = 'color:inherit;background:transparent;border:0;text-decoration:underline;cursor:pointer;font:inherit';
+          dismiss.onclick = function() { notice.remove(); };
+          notice.appendChild(label);
+          notice.appendChild(dismiss);
+          document.body.appendChild(notice);
+        }
+        window.addEventListener('crafton:connection', function(event) {
+          connectionNotice(event.detail.scope, event.detail.resolved);
+        });
         var createErrorOverlay = function(title, message, stack) {
           if (document.getElementById('crafton-error-overlay')) return;
           var overlay = document.createElement('div');
@@ -51,7 +85,7 @@
           msgBox.style.padding = '1.2rem';
           msgBox.style.borderRadius = '4px';
           msgBox.style.borderLeft = '4px solid #FF4C4C';
-          msgBox.innerHTML = '<strong>Error Message:</strong> ' + message;
+          msgBox.textContent = 'Error Message: ' + message;
 
           var stackBox = document.createElement('pre');
           stackBox.style.background = '#140E0E';
@@ -95,6 +129,12 @@
             return;
           }
           var reason = event.reason || 'Unknown Rejection';
+          if ((reason.name === 'TypeError' && /^(?:Failed to fetch|Load failed|NetworkError when attempting to fetch resource\.?)$/i.test(reason.message)) ||
+              reason.name === 'AuthRetryableFetchError') {
+            connectionNotice(reason.name === 'AuthRetryableFetchError' ? 'auth' : 'request', false);
+            // Keep the browser's original diagnostic in DevTools.
+            return;
+          }
           var errorMsg = typeof reason === 'object' ? (reason.message || reason.toString()) : reason;
           var stack = reason.stack || '';
           createErrorOverlay('⚡ UNHANDLED PROMISE REJECTION', errorMsg, stack);
