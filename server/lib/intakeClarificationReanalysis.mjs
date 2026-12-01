@@ -1,5 +1,7 @@
 import { extractIntakeSource, getIntakeSourceKind } from "./intakeSourceReader.mjs";
 import { screenClientQuestions } from "../../shared/intakeQuestionCheck.mjs";
+import { queueConceptRevision } from "../../shared/clientProjectEditing.mjs";
+import { sameDrawingDimensions } from "./drawingDimensions.mjs";
 
 const MODEL_TIMEOUT_MS = Math.max(10_000, Number(process.env.INTAKE_REANALYSIS_TIMEOUT_MS || 120_000));
 const MODEL_MAX_TOKENS = Math.max(6_000, Number(process.env.INTAKE_REANALYSIS_MAX_TOKENS || 8_000));
@@ -95,14 +97,20 @@ export async function reanalyzeIntakeClarifications({
     clarification_workflow: inProgressWorkflow
   };
 
-  await updateJob(supabase, cleanJobId, {
-    status: "needs_review",
-    step: "ai_clarification_reanalysis",
-    review_status: "pending",
-    review_notes: "Client answers received. We are re-analysing the intake draft.",
-    client_answers: normalizedAnswers,
-    result_json: inProgressResult
-  });
+  let current = await updateJob(
+    supabase,
+    cleanJobId,
+    {
+      status: "needs_review",
+      step: "ai_clarification_reanalysis",
+      review_status: "pending",
+      review_notes: "Client answers received. We are re-analysing the intake draft.",
+      client_answers: normalizedAnswers,
+      result_json: inProgressResult
+    },
+    job.updated_at
+  );
+  if (!current) throw httpError(409, "The order changed. Refresh and submit the answers again.");
 
   let sourceEvidence = { text: "", status: "structured_result_only", fileName: "" };
   let modelResult;
@@ -120,25 +128,26 @@ export async function reanalyzeIntakeClarifications({
     modelError = clean(error?.message || error).slice(0, 500);
   }
 
-  const applied = modelResult
-    ? applyClarificationAnalysis({
-        result,
-        request,
-        answeredQuestions,
-        modelResult,
-        sourceEvidence,
-        analyzedAt: new Date().toISOString()
-      })
-    : buildFailedAnalysis({
-        result,
-        request,
-        answeredQuestions,
-        sourceEvidence,
-        submittedAt,
-        error: modelError || "Re-analysis did not return a result."
-      });
+  const analyze = (base, analysis) =>
+    analysis
+      ? applyClarificationAnalysis({
+          result: base,
+          request,
+          answeredQuestions,
+          modelResult: analysis,
+          sourceEvidence,
+          analyzedAt: new Date().toISOString()
+        })
+      : buildFailedAnalysis({
+          result: base,
+          request,
+          answeredQuestions,
+          sourceEvidence,
+          submittedAt,
+          error: modelError || "Re-analysis did not return a result."
+        });
 
-  const updates = {
+  const updatesFor = (applied) => ({
     status: "needs_review",
     step:
       applied.workflow.status === "ready_for_approval"
@@ -160,9 +169,31 @@ export async function reanalyzeIntakeClarifications({
           : "Client answers were saved, but re-analysis requires manual Cho review.",
     client_answers: applied.workflow.continue_client_clarification ? {} : normalizedAnswers,
     result_json: applied.result
-  };
+  });
 
-  const savedJob = await updateJob(supabase, cleanJobId, updates, true);
+  let applied, savedJob;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const base = objectValue(current?.result_json);
+    if (
+      base.clarification_workflow?.submitted_at !== submittedAt ||
+      base.clarification_workflow?.status !== "analyzing" ||
+      current.review_status !== "pending"
+    )
+      break;
+    // A worker may finish a drawing while the model reads the FF&E. Keep that revision.
+    // If the underlying specifications changed as well, preserve the answers for staff review.
+    const changedSpec =
+      attempt > 0 &&
+      JSON.stringify(buildModelVisibleDraft(base)) !== JSON.stringify(buildModelVisibleDraft(inProgressResult));
+    if (changedSpec) modelError = "The specification changed while reviewing these answers.";
+    applied = analyze(base, changedSpec ? null : modelResult);
+    savedJob = await updateJob(supabase, cleanJobId, updatesFor(applied), current.updated_at);
+    if (savedJob) break;
+    const latest = await supabase.from("intake_jobs").select("*").eq("id", cleanJobId).maybeSingle();
+    if (latest.error) throw latest.error;
+    current = latest.data;
+  }
+  if (!savedJob) throw httpError(409, "The order changed during review. Refresh the order to continue.");
   await writeWorkflowEvent(supabase, {
     job,
     user,
@@ -203,6 +234,12 @@ export function applyClarificationAnalysis({
     const auditPatch = buildAuditPatch(before, after, ITEM_PATCH_FIELDS);
     if (Object.keys(auditPatch).length) auditItemPatches.push({ item_index: index, patch: auditPatch });
     appliedChanges.push(...describeChanges(before, after, `Item ${index + 1}`));
+  }
+  for (const [index, item] of nextItems.entries()) {
+    const before = originalItems[index];
+    if (item.dimensions_text !== before.dimensions_text && !sameDrawingDimensions(before, item)) {
+      nextItems[index] = queueConceptRevision({ ...item, dimensions: {} }, "dimensions_changed", analyzedAt);
+    }
   }
   const auditProjectPatch = buildAuditPatch(objectValue(original.project), nextProject, PROJECT_PATCH_FIELDS);
   appliedChanges.unshift(...describeChanges(objectValue(original.project), nextProject, "Project"));
@@ -664,10 +701,14 @@ function assertCanAnswerJob(user, job) {
   }
 }
 
-async function updateJob(supabase, jobId, updates, returnRow = false) {
-  let query = supabase.from("intake_jobs").update(updates).eq("id", jobId);
-  if (returnRow) query = query.select("*").single();
-  const { data, error } = await query;
+async function updateJob(supabase, jobId, updates, expectedVersion) {
+  const { data, error } = await supabase
+    .from("intake_jobs")
+    .update({ ...updates, updated_at: new Date().toISOString() })
+    .eq("id", jobId)
+    .eq("updated_at", expectedVersion)
+    .select("*")
+    .maybeSingle();
   if (error) throw error;
   return data || null;
 }

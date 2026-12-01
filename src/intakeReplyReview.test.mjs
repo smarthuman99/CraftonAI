@@ -23,6 +23,28 @@ const replied = () => ({
     ]
   }
 });
+test("confirming a pre-upgrade correction requeues only a sheet that demonstrably uses the old dimensions", () => {
+  const job = replied();
+  const old = "1300 x 650 x",
+    revised = "W 2480 D 855 H 1150 mm";
+  const item = job.result_json.items[0];
+  Object.assign(item, {
+    dimensions_text: revised,
+    technical_drawing: {
+      status: "ai_concept",
+      drawing_storage_path: "old.png",
+      dimension_annotations: { sourceText: old }
+    }
+  });
+  job.result_json.clarification_history[0].applied_patch = {
+    items: [{ item_index: 0, patch: { dimensions_text: { from: old, to: revised } } }]
+  };
+  const confirm = () =>
+    reviewOrderAnswer(job, reply, "confirmed", "staff", "now").result_json.items[0].technical_drawing;
+  assert.equal(confirm().status, "queued");
+  item.technical_drawing.dimension_annotations.sourceText = revised;
+  assert.equal(confirm().status, "ai_concept");
+});
 test("the same current question keeps its raw answer, scope and review decision in one row", () => {
   const job = replied(),
     view = buildOrderQuestions(job, [chair]);

@@ -4,6 +4,7 @@ import sharp from "sharp";
 import { drawingDimensions, drawingViewDimensions, dimensionSummary } from "./drawingDimensions.mjs";
 import { prepareDrawingViews, dimensionedViewsSvg } from "./drawingDimensionLayout.mjs";
 import {
+  applyDrawingWorkerOutcome,
   buildItemTrackingUrl,
   buildTechnicalDrawingSvg,
   buildGenerationPrompt,
@@ -17,6 +18,30 @@ import {
 } from "./technicalDrawing.mjs";
 
 const image = { mimeType: "image/png", dataBase64: Buffer.alloc(256, 1).toString("base64") };
+
+test("publishes a redraw alongside newer answer reviews and discards superseded generations", () => {
+  const item = {
+    id: "DH-06A",
+    dimensions_text: "W 2480 D 855 H 1150 mm",
+    technical_drawing: { status: "generating", started_at: "claim-1" }
+  };
+  const job = { result_json: { items: [item], clarification_answer_reviews: [{ decision: "confirmed" }] } };
+  const claim = {
+    itemId: item.id,
+    startedAt: "claim-1",
+    dimensions: { dimensions_text: item.dimensions_text },
+    geometryKey: drawingGeometryInputKey(item)
+  };
+  const drawing = { status: "ai_concept", draft_storage_path: "revision.png" };
+  const saved = applyDrawingWorkerOutcome(job, 0, claim, drawing);
+  assert.deepEqual(saved.items[0].technical_drawing, drawing);
+  assert.deepEqual(saved.clarification_answer_reviews, job.result_json.clarification_answer_reviews);
+  assert.equal(applyDrawingWorkerOutcome({ result_json: saved }, 0, claim, drawing), null);
+  item.dimensions_text = "W 248 D 85.5 H 115 cm";
+  assert.ok(applyDrawingWorkerOutcome(job, 0, claim, drawing));
+  item.dimensions_text = "W 2500 D 855 H 1150 mm";
+  assert.equal(applyDrawingWorkerOutcome(job, 0, claim, drawing), null);
+});
 
 test("builds a secure IP Item Passport tracking URL", () => {
   const previous = process.env.THREE_VIEW_PUBLIC_APP_URL;

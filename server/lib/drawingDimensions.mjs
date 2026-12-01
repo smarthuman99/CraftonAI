@@ -177,6 +177,16 @@ export function drawingDimensions(item = {}) {
   };
 }
 
+// Compare the rendered specification, so equivalent units or a different axis order do not cost a new image.
+export function sameDrawingDimensions(before, after) {
+  const signature = (item) => {
+    const d = drawingDimensions(item);
+    if (!Object.keys(d.values).length) return d.sourceText.trim().toLowerCase();
+    return JSON.stringify([Object.entries(d.values).sort(), d.notes, d.sections, d.pieceCount, d.missing]);
+  };
+  return signature(before) === signature(after);
+}
+
 // Explicit section dimensions describe a unit, not a stretched whole assembly.
 // Keep overall values for the schedule/title block and label the pictured unit.
 export function drawingViewDimensions(dimensions) {

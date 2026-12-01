@@ -80,6 +80,33 @@ test("customer replies cannot clear an unresolved source evidence gate", () => {
   assert.match(applied.workflow.summary_en, /internal review/);
 });
 
+test("a revised dimension in a client reply queues only that concept, preserving the old sheet", () => {
+  const base = baseResult();
+  base.items.push({ id: "other", dimensions_text: "W 300 mm" });
+  const update = (result, dimensions_text) =>
+    applyClarificationAnalysis({
+      result,
+      request: normalizeClarificationRequest(result, { id: "job" }),
+      answeredQuestions: [{ id: "Q3", item_id: base.items[0].id, answer: dimensions_text }],
+      modelResult: { item_patches: [{ item_index: 0, patch: { dimensions_text } }] }
+    }).result;
+  const revised = update(base, "W 2480 x D 855 x H 1150 mm");
+  const drawing = revised.items[0].technical_drawing;
+  assert.equal(drawing.status, "queued");
+  assert.equal(drawing.regeneration_reason, "dimensions_changed");
+  assert.equal(drawing.draft_storage_path, undefined);
+  assert.equal(drawing.revisions[0].storage_path, "drawings/sofa.png");
+  assert.deepEqual(base.items[1], revised.items[1]);
+  revised.items[0].technical_drawing = { ...drawing, status: "generating", attempts: 1 };
+  const again = update(revised, "H 115 x W 248 x D 85.5 cm");
+  assert.deepEqual(again.items[0].technical_drawing, revised.items[0].technical_drawing);
+  base.items[0].technical_drawing = { status: "formal", formal_storage_path: "supplier/approved.pdf" };
+  const supplier = update(base, "W 2480 D 855 H 1150 mm").items[0].technical_drawing;
+  assert.equal(supplier.status, "formal");
+  assert.equal(supplier.formal_storage_path, "supplier/approved.pdf");
+  assert.equal(supplier.specification_review_required, true);
+});
+
 test("applies client-supported patches, replaces resolved questions and preserves drawing metadata", () => {
   const result = baseResult();
   const request = normalizeClarificationRequest(result, { id: "JOB-1" });

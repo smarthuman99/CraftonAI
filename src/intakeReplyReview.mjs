@@ -1,4 +1,5 @@
 import { questionOwner, screenClientQuestions } from "../shared/intakeQuestionCheck.mjs";
+import { queueConceptRevision } from "../shared/clientProjectEditing.mjs";
 const list = (value) => (Array.isArray(value) ? value : []);
 const textOf = (entry) => (typeof entry === "string" ? entry : entry?.question || entry?.text || entry?.message || "");
 const normalized = (s) =>
@@ -289,6 +290,26 @@ export function reviewOrderAnswer(job, row, decision, reviewer, reviewedAt, cand
   if (decision === "follow_up") {
     next.open_questions = [...new Set([...list(result.open_questions), current.question])];
     return { result_json: next };
+  }
+  // Older reply analyses updated the dimensions without queuing a drawing. Only recover
+  // a sheet whose recorded source is the old value of this same item's audited change.
+  const index = current.item_index;
+  const item = result.items?.[index];
+  if (Number.isInteger(index) && item?.id && item.id === current.item_id) {
+    const drawing = item.technical_drawing;
+    const delta = list(view.record.applied_patch?.items).findLast(
+      (p) => p.item_index === index && p.patch?.dimensions_text
+    )?.patch.dimensions_text;
+    if (
+      delta?.from &&
+      delta.to === item.dimensions_text &&
+      delta.from !== delta.to &&
+      ["system_generated", "ai_concept"].includes(drawing?.status) &&
+      drawing.dimension_annotations?.sourceText === delta.from
+    ) {
+      next.items = [...result.items];
+      next.items[index] = queueConceptRevision(item, "dimensions_changed", reviewedAt);
+    }
   }
   for (const field of [
     "questions",

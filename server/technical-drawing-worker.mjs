@@ -1,5 +1,10 @@
 import { createSupabaseAdmin } from "./lib/supabaseAdmin.mjs";
-import { generateTechnicalDrawingForItem, technicalDrawingPendingItems } from "./lib/technicalDrawing.mjs";
+import {
+  applyDrawingWorkerOutcome,
+  drawingGeometryInputKey,
+  generateTechnicalDrawingForItem,
+  technicalDrawingPendingItems
+} from "./lib/technicalDrawing.mjs";
 import { isJobAutomationActive } from "./lib/projectLifecycle.mjs";
 
 const supabase = createSupabaseAdmin();
@@ -9,6 +14,7 @@ const quotaBackoffMs = Number(process.env.THREE_VIEW_QUOTA_BACKOFF_MINUTES || 60
 const runOnce = process.argv.includes("--once");
 let running = false;
 let pausedUntil = 0;
+let scanOffset = 0;
 
 const readResult = (value) => {
   if (!value) return {};
@@ -30,15 +36,20 @@ async function findPendingItem() {
     .from("intake_jobs")
     .select("*, intake_files(*), projects(*)")
     .in("status", ["needs_review", "completed"])
-    .order("created_at", { ascending: false })
-    .limit(scanLimit);
+    .order("updated_at", { ascending: false })
+    .order("id")
+    .range(scanOffset, scanOffset + scanLimit - 1);
   if (error) throw error;
 
   for (const job of data || []) {
     if (!isJobAutomationActive(job)) continue;
     const pending = technicalDrawingPendingItems(job);
-    if (pending.length) return { job, ...pending[0] };
+    if (pending.length) {
+      scanOffset = 0;
+      return { job, ...pending[0] };
+    }
   }
+  scanOffset = data?.length === scanLimit ? scanOffset + scanLimit : 0;
   return null;
 }
 
@@ -62,6 +73,13 @@ async function processPendingItem({ job, item, index }) {
   const result = readResult(job.result_json);
   const items = Array.isArray(result.items) ? [...result.items] : [];
   const previousDrawing = item.technical_drawing || {};
+  const file = Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
+  const claim = {
+    itemId: item.id,
+    dimensions: { dimensions_text: item.dimensions_text, dimensions: item.dimensions },
+    startedAt: new Date().toISOString(),
+    geometryKey: drawingGeometryInputKey(item, file)
+  };
   items[index] = {
     ...items[index],
     technical_drawing: {
@@ -71,13 +89,15 @@ async function processPendingItem({ job, item, index }) {
       lifecycle_stage: "concept_generation",
       review_status: "not_applicable",
       attempts: Number(previousDrawing.attempts || 0) + 1,
-      started_at: new Date().toISOString()
+      started_at: claim.startedAt
     }
   };
-  const drawingVersion = await saveResult(job.id, { ...result, items }, job.updated_at);
+  const claimed = { ...job, result_json: { ...result, items } };
+  claimed.updated_at = await saveResult(job.id, claimed.result_json, job.updated_at);
+  let drawing;
 
   try {
-    const drawing = await generateTechnicalDrawingForItem({
+    drawing = await generateTechnicalDrawingForItem({
       supabase,
       job,
       result,
@@ -85,47 +105,54 @@ async function processPendingItem({ job, item, index }) {
       itemIndex: index,
       userId: jobUserId(job)
     });
-    items[index] = {
-      ...items[index],
-      sku: items[index].sku || drawing.sku,
-      tracking_id: items[index].tracking_id || drawing.tracking_id,
-      tracking_url: items[index].tracking_url || drawing.tracking_url,
-      technical_drawing: drawing
-    };
-    await saveResult(job.id, { ...result, items }, drawingVersion);
-    console.log(`Generated technical drawing for intake job ${job.id}, item ${index + 1}`);
   } catch (error) {
-    if (error.code === "EDIT_CONFLICT") return;
     const waitingForQuota = Number(error?.httpStatus || 0) === 429;
     const retryAfterMs = Math.max(Number(error?.retryAfterSeconds || 0) * 1000, quotaBackoffMs);
     const retryAfter = waitingForQuota ? new Date(Date.now() + retryAfterMs).toISOString() : null;
     if (waitingForQuota) pausedUntil = Date.now() + retryAfterMs;
-    items[index] = {
-      ...items[index],
-      technical_drawing: {
-        ...previousDrawing,
-        status: waitingForQuota ? "waiting_for_quota" : "generation_failed",
-        drawing_kind: "ai_concept",
-        lifecycle_stage: "concept_generation",
-        review_status: "not_applicable",
-        attempts: waitingForQuota ? Number(previousDrawing.attempts || 0) : Number(previousDrawing.attempts || 0) + 1,
-        error_code: waitingForQuota
-          ? "provider_quota_exceeded"
-          : error?.name === "AbortError"
-            ? "generation_timeout"
-            : error?.code === "DRAWING_LAYOUT_REVIEW"
-              ? "drawing_layout_review"
-              : "generation_failed",
-        provider_http_status: Number(error?.httpStatus) || null,
-        diagnostic_geometry_path: error.diagnosticGeometryPath || null,
-        diagnostic_geometry_key: error.diagnosticGeometryKey || null,
-        layout_review_reason: error?.code === "DRAWING_LAYOUT_REVIEW" ? error.message : null,
-        retry_after: retryAfter,
-        updated_at: new Date().toISOString()
-      }
+    drawing = {
+      ...previousDrawing,
+      status: waitingForQuota ? "waiting_for_quota" : "generation_failed",
+      drawing_kind: "ai_concept",
+      lifecycle_stage: "concept_generation",
+      review_status: "not_applicable",
+      attempts: waitingForQuota ? Number(previousDrawing.attempts || 0) : Number(previousDrawing.attempts || 0) + 1,
+      error_code: waitingForQuota
+        ? "provider_quota_exceeded"
+        : error?.name === "AbortError"
+          ? "generation_timeout"
+          : error?.code === "DRAWING_LAYOUT_REVIEW"
+            ? "drawing_layout_review"
+            : "generation_failed",
+      provider_http_status: Number(error?.httpStatus) || null,
+      diagnostic_geometry_path: error.diagnosticGeometryPath || null,
+      diagnostic_geometry_key: error.diagnosticGeometryKey || null,
+      layout_review_reason: error?.code === "DRAWING_LAYOUT_REVIEW" ? error.message : null,
+      retry_after: retryAfter,
+      updated_at: new Date().toISOString()
     };
-    await saveResult(job.id, { ...result, items }, drawingVersion);
     console.error(`Technical drawing failed for intake job ${job.id}, item ${index + 1}:`, error.message || error);
+  }
+  // Confirming an answer changes the order version while Gemini is running. Rebase the single
+  // drawing on the latest order without paying for the same generation a second time.
+  let current = claimed;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (!current || !isJobAutomationActive(current)) return;
+    const next = applyDrawingWorkerOutcome(current, index, claim, drawing);
+    if (!next) return;
+    try {
+      await saveResult(job.id, next, current.updated_at);
+      return;
+    } catch (error) {
+      if (error.code !== "EDIT_CONFLICT") throw error;
+    }
+    const { data, error } = await supabase
+      .from("intake_jobs")
+      .select("*, intake_files(*), projects(*)")
+      .eq("id", job.id)
+      .maybeSingle();
+    if (error) throw error;
+    current = data;
   }
 }
 

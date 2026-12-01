@@ -44,6 +44,41 @@ export function protectedItem(item = {}) {
   );
 }
 
+// Revisions keep their original storage objects. Only the current concept is invalidated.
+export function queueConceptRevision(item, reason, at) {
+  const old = item.technical_drawing || item.technicalDrawing || {};
+  const next = { ...item };
+  if (protectedItem(item) || old.drawing_kind === "supplier_shop_drawing" || old.formal_storage_path) {
+    next.technical_drawing = { ...old, specification_review_required: true };
+  } else {
+    const revisions = [...(old.revisions || [])];
+    const path = old.draft_storage_path || old.drawing_storage_path || old.draftStoragePath || old.storagePath;
+    if (path && !revisions.some((r) => r.storage_path === path)) {
+      revisions.push({
+        revision: old.current_revision || old.currentRevision || "R00",
+        kind: "ai_concept",
+        source: "ai",
+        review_status: "reference_only",
+        storage_bucket: old.storage_bucket || old.storageBucket || "intake-files",
+        storage_path: path,
+        created_at: old.generated_at || old.generatedAt || null
+      });
+    }
+    next.technical_drawing = {
+      status: "queued",
+      drawing_kind: "ai_concept",
+      lifecycle_stage: "concept_generation",
+      regeneration_reason: reason,
+      queued_at: at,
+      attempts: 0,
+      revisions
+    };
+    delete next.drawing_thumbnail_ref;
+  }
+  delete next.technicalDrawing;
+  return next;
+}
+
 export function requiresProjectReview(project, jobs, downstream = false) {
   return Boolean(
     downstream ||
@@ -117,7 +152,7 @@ export function applyItemFields(item, fields, { at, actorId, image } = {}) {
   if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1000000)
     throw editError("Quantity must be a whole number between 1 and 1,000,000.");
   const previous = itemFields(item);
-  const next = {
+  let next = {
     ...item,
     item_type_en: name,
     item_type_cn: name,
@@ -171,14 +206,11 @@ export function applyItemFields(item, fields, { at, actorId, image } = {}) {
   const drawingChanged =
     image || ["name", "dimensions", "material", "color"].some((key) => previous[key] !== text(fields[key]));
   if (drawingChanged) {
-    // Retain the full old drawing in the revision record, but never present it as the new specification.
-    next.technical_drawing = {
-      status: "queued",
-      drawing_kind: "ai_concept",
-      lifecycle_stage: "concept_generation",
-      attempts: 0
-    };
-    delete next.technicalDrawing;
+    next = queueConceptRevision(
+      next,
+      previous.dimensions !== next.dimensions_text ? "dimensions_changed" : "specification_changed",
+      at
+    );
   }
   next.client_revisions = [
     ...(item.client_revisions || []),

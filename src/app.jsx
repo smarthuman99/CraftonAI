@@ -504,6 +504,8 @@ const normalizeTechnicalDrawing = (item = {}) => {
     lifecycleStage: drawing.lifecycle_stage || drawing.lifecycleStage || "",
     reviewStatus: drawing.review_status || drawing.reviewStatus || "pending_admin",
     currentRevision: drawing.current_revision || drawing.currentRevision || "R00",
+    regenerationReason: drawing.regeneration_reason || "",
+    specificationReviewRequired: Boolean(drawing.specification_review_required),
     revisions: Array.isArray(drawing.revisions) ? drawing.revisions : [],
     thumbnailRef: item.drawing_thumbnail_ref || null,
     url: drawing.drawing_url || drawing.url || "",
@@ -8280,6 +8282,27 @@ function App() {
       const key = String(item.id || item.sku || item.skuCode || `${item.typeEn || item.typeCn || "item"}-${index}`);
       return { item, index, key, drawing, drawingUrl };
     });
+    const drawingStatusLabel = (drawing) => {
+      if (drawing.specificationReviewRequired)
+        return label("规格已变更，请复核供应商图纸", "Specification changed · review supplier drawing");
+      if (isManufacturingDrawing(drawing)) return label("供应商图纸 · 已批准", "Supplier drawing · approved");
+      switch (drawing.status) {
+        case "queued":
+          return drawing.regenerationReason === "dimensions_changed"
+            ? label("尺寸已更新 · 三视图待生成", "Dimensions updated · three-view queued")
+            : label("三视图待生成", "Three-view queued");
+        case "generating":
+          return label("Gemini 正在生成三视图", "Gemini is generating the three-view");
+        case "waiting_for_quota":
+          return label("等待 Gemini 配额恢复后重试", "Waiting for Gemini quota to retry");
+        case "generation_failed":
+          return label("三视图生成失败，请检查参考图", "Three-view generation failed · check the reference image");
+        default:
+          return isAiConceptDrawing(drawing)
+            ? label(`概念三视图 · ${drawing.currentRevision}`, `Concept three-view · ${drawing.currentRevision}`)
+            : label("图纸待生成", "Drawing pending");
+      }
+    };
     const itemQuestionMap = new Map(intakeItemRecords.map((record) => [record.key, []]));
 
     missingQuestions.forEach((question, questionIndex) => {
@@ -8885,15 +8908,7 @@ function App() {
                                   <i className="fa-regular fa-image" aria-hidden="true"></i>
                                 </span>
                               )}
-                              <small>
-                                {isManufacturingDrawing(drawing)
-                                  ? "Supplier approved"
-                                  : isAiConceptDrawing(drawing)
-                                    ? "Concept"
-                                    : drawing.status === "generating"
-                                      ? "Generating"
-                                      : "Pending"}
-                              </small>
+                              <small>{drawingStatusLabel(drawing)}</small>
                             </div>
                             <div className="intake-next-item-decision" data-label={label("详情", "Details")}>
                               <button
@@ -9222,18 +9237,10 @@ function App() {
 
                       <section className="intake-next-sheet-drawing-status">
                         <div>
-                          <span>Drawing status</span>
-                          <strong>
-                            {isManufacturingDrawing(selectedIntakeItem.drawing)
-                              ? "Supplier shop drawing · approved for manufacture"
-                              : isAiConceptDrawing(selectedIntakeItem.drawing)
-                                ? "Concept reference · not for manufacture"
-                                : selectedIntakeItem.drawing.status === "generating"
-                                  ? "Generating"
-                                  : "Pending"}
-                          </strong>
+                          <span>{label("图纸状态", "Drawing status")}</span>
+                          <strong>{drawingStatusLabel(selectedIntakeItem.drawing)}</strong>
                         </div>
-                        {isAiConceptDrawing(selectedIntakeItem.drawing) && (
+                        {selectedIntakeItem.drawingUrl && isAiConceptDrawing(selectedIntakeItem.drawing) && (
                           <small>
                             Review the dimensions, quantity and specification above. Supplier CAD becomes the
                             manufacturing drawing after supplier appointment and technical approval.

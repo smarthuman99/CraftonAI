@@ -3,8 +3,14 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QRCodeSVG } from "qrcode.react";
 import { randomUUID, createHash } from "node:crypto";
-import { drawingDimensions, drawingViewDimensions, dimensionSummary } from "./drawingDimensions.mjs";
+import {
+  drawingDimensions,
+  drawingViewDimensions,
+  dimensionSummary,
+  sameDrawingDimensions
+} from "./drawingDimensions.mjs";
 import { prepareDrawingViews, dimensionedViewsSvg } from "./drawingDimensionLayout.mjs";
+import { protectedItem } from "../../shared/clientProjectEditing.mjs";
 
 const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_DRAWING_MODEL = "gemini-3.1-flash-image";
@@ -112,8 +118,9 @@ const trackingQrDataUrl = (trackingUrl) => {
 };
 
 export function technicalDrawingEligible({ item = {}, file = null } = {}) {
-  if (item.spreadsheet_review_status === "held") return false;
+  if (item.spreadsheet_review_status === "held" || protectedItem(item)) return false;
   const drawing = normalizeDrawing(item.technical_drawing || item.technicalDrawing);
+  if (drawing.drawing_kind === "supplier_shop_drawing" || drawing.formal_storage_path) return false;
   if (["system_generated", "ai_concept", "formal", "approved_for_manufacture"].includes(drawing.status)) return false;
   const retryAfter = new Date(drawing.retry_after || 0).getTime();
   if (retryAfter && retryAfter > Date.now()) return false;
@@ -317,6 +324,7 @@ function dimensionsBlock(item) {
 
 function drawingBasis(item, formal) {
   if (formal) return "SUPPLIER CAD / SHOP DRAWING";
+  if (item.technical_drawing?.regeneration_reason === "dimensions_changed") return "REVISED DIMENSIONS · CONCEPT";
   return item.dimension_revision?.confirmed_text === item.dimensions_text
     ? "CONFIRMED REVISION · CONCEPT"
     : "CLIENT FF&amp;E · CONCEPT";
@@ -335,6 +343,33 @@ export function drawingGeometryInputKey(item, file) {
       })
     )
     .digest("hex");
+}
+
+// Publish only the worker claim that still owns this specification. Another edit may have
+// queued a newer drawing, even if both generations started on the same furniture line.
+export function applyDrawingWorkerOutcome(job, index, claim, drawing) {
+  const result = job.result_json || {};
+  const item = result.items?.[index];
+  const file = Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
+  if (
+    !item ||
+    item.id !== claim.itemId ||
+    item.spreadsheet_review_status === "held" ||
+    protectedItem(item) ||
+    item.technical_drawing?.status !== "generating" ||
+    item.technical_drawing.started_at !== claim.startedAt ||
+    !sameDrawingDimensions(item, claim.dimensions) ||
+    drawingGeometryInputKey({ ...item, ...claim.dimensions }, file) !== claim.geometryKey
+  )
+    return null;
+  const items = [...result.items];
+  items[index] = { ...item, technical_drawing: drawing };
+  if (drawing.status === "ai_concept") {
+    items[index].sku ||= drawing.sku;
+    items[index].tracking_id ||= drawing.tracking_id;
+    items[index].tracking_url ||= drawing.tracking_url;
+  }
+  return { ...result, items };
 }
 
 async function requestGeneratedViews({ item, projectName, references }) {
@@ -566,7 +601,8 @@ export async function generateTechnicalDrawingForItem({ supabase, job, result, i
   let generatedImage;
   if (
     previous.diagnostic_geometry_path?.startsWith(`${userId || "unowned"}/derived/${job.id}/technical-drawings/`) &&
-    previous.diagnostic_geometry_key === geometryInputKey
+    previous.diagnostic_geometry_key === geometryInputKey &&
+    previous.error_code !== "drawing_layout_review"
   ) {
     const saved = await supabase.storage.from(DRAWING_BUCKET).download(previous.diagnostic_geometry_path);
     if (saved.error) throw new Error("Could not load saved drawing geometry for review.");
@@ -644,7 +680,11 @@ export async function generateTechnicalDrawingForItem({ supabase, job, result, i
     geometry_storage_path: geometryPath,
     geometry_input_key: geometryInputKey,
     dimensions_source:
-      item.dimension_revision?.confirmed_text === item.dimensions_text ? "user_confirmed_revision" : "client_ffe",
+      item.dimension_revision?.confirmed_text === item.dimensions_text
+        ? "user_confirmed_revision"
+        : previous.regeneration_reason === "dimensions_changed"
+          ? "revised_specification"
+          : "client_ffe",
     dimension_annotations: {
       ...dimensions,
       view_scope: drawingViewDimensions(dimensions).scope || "overall",
