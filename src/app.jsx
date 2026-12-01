@@ -56,6 +56,11 @@ const SupplierProductionPortal = deferredWorkspace(() => import("./components/Su
 import { AdminLocalized, adminText, createAdminPortal } from "./adminI18n";
 import { deriveProjectLifecycle, mergeProjectJobSources } from "./projectLifecycle.js";
 import { normalizeProjectItemsForLoading } from "./loadingAiProjectItems.js";
+import {
+  legacyClarificationQuestions,
+  normalizeClarificationQuestions
+} from "../shared/intakeClarificationQuestions.mjs";
+import { answerAt, answerBatchKey, collectBatchAnswers } from "./intakeAnswerBatch.mjs";
 import { callWorkflowAi } from "./components/workflowAiClient.js";
 import "./components/projectSupport.css";
 const ProjectSupportWidget = deferredWorkspace(() => import("./components/ProjectSupportWidget.jsx"));
@@ -401,36 +406,6 @@ const safeJsonObject = (value, fallback = {}) => {
   }
 };
 
-const GENERIC_CLARIFICATION_MESSAGES = new Set(
-  [
-    "Please answer the missing specification questions before RFQ.",
-    "Please provide the missing specification details.",
-    "Requested client clarification before RFQ.",
-    "Client submitted clarification answers.",
-    "请补充缺少的规格资料。",
-    "请在询价前回答缺失的规格问题。"
-  ].map((message) => message.toLowerCase())
-);
-
-const normalizeClarificationQuestions = (...sources) => {
-  const questions = sources
-    .flatMap((source) => (Array.isArray(source) ? source : [source]))
-    .flatMap((entry) => {
-      const value =
-        entry && typeof entry === "object" ? entry.question || entry.text || entry.message || "" : String(entry || "");
-      return value.split(/\r?\n+/);
-    })
-    .map((question) =>
-      question
-        .replace(/^\s*(?:[-*\u2022]|\d+[.)])\s*/, "")
-        .replace(/\s+/g, " ")
-        .trim()
-    )
-    .filter((question) => question && !GENERIC_CLARIFICATION_MESSAGES.has(question.toLowerCase()));
-
-  return Array.from(new Set(questions));
-};
-
 const isPendingIntakeValue = (value) =>
   /^(?:|to confirm|pending|unknown|n\/?a|待确认|待確認|未确认|未確認)$/i.test(String(value || "").trim());
 
@@ -452,43 +427,6 @@ const buildClarificationRequest = ({ questions = [], scope = "project", item = n
       item_index: Number.isInteger(Number(item?.index)) ? Number(item.index) : null
     }))
   };
-};
-
-const buildSpecificClarificationFallback = ({ job = {}, project = {}, result = {}, items = [] } = {}) => {
-  if (
-    !result.customer_delivery &&
-    !project.desired_delivery_date &&
-    !result.desired_delivery_date &&
-    !project.delivery_window &&
-    !result.delivery_window
-  ) {
-    return "Please confirm your target delivery date or required delivery window.";
-  }
-
-  if (!job.destination && !project.destination && !project.delivery_address && !result.delivery_address) {
-    return "Please confirm the delivery destination and full receiving address.";
-  }
-
-  if (!job.quantity_text && !items.some((item) => Number(item.quantity || item.qty || 0) > 0)) {
-    return "Please confirm the required quantity for each furniture item.";
-  }
-
-  if (
-    items.some(
-      (item) =>
-        !item.dimensions_text &&
-        !(typeof item.dimensions === "string" && item.dimensions.trim()) &&
-        !(item.dimensions && typeof item.dimensions === "object" && Object.keys(item.dimensions).length)
-    )
-  ) {
-    return "Please confirm the width, depth, and height required for each furniture item.";
-  }
-
-  if (items.some((item) => !item.material_en && !item.material_cn && !item.fabric_code)) {
-    return "Please confirm the required material or fabric specification for each furniture item.";
-  }
-
-  return "Please confirm the outstanding specification requested by the Crafton project team.";
 };
 
 const normalizeGroupingText = (value) =>
@@ -584,18 +522,7 @@ const normalizeReviewJob = (job = {}) => {
   const clarificationRequest = safeJsonObject(result.clarification_request, {});
   const clarificationWorkflow = safeJsonObject(result.clarification_workflow, {});
   const projectLifecycle = safeJsonObject(result.project_lifecycle || result.projectLifecycle, {});
-  const savedQuestions = normalizeClarificationQuestions(
-    result.open_questions,
-    result.questions,
-    result.client_questions,
-    result.clarification_questions
-  );
-  const reviewNoteQuestions =
-    reviewStatus === "revision_requested" ? normalizeClarificationQuestions(job.review_notes) : [];
-  const questions = Array.from(new Set([...reviewNoteQuestions, ...savedQuestions]));
-  if (reviewStatus === "revision_requested" && questions.length === 0) {
-    questions.push(buildSpecificClarificationFallback({ job, project, result, items }));
-  }
+  const questions = legacyClarificationQuestions(result, job);
   const requestedQuestions = clarificationRequest.items?.length
     ? clarificationRequest.items.map((item) =>
         [item.question || item.text || item, item.follow_up_note].filter(Boolean).join(" · ")
@@ -6315,42 +6242,41 @@ function App() {
     }
   };
 
-  const handleSubmitClientAnswers = async (job) => {
+  const updateClientAnswerDraft = (batchKey, index, value, saved) => {
+    setClientAnswerDrafts((previous) => ({
+      ...previous,
+      [batchKey]: { ...(previous[batchKey] || saved || {}), [index]: value }
+    }));
+  };
+  const handleSubmitClientAnswers = async (job, expectedBatchKey) => {
     const normalized = normalizeReviewJob(job);
-    const answers = clientAnswerDrafts[job.id] || {};
-    const hasAnswer = Object.values(answers).some((value) => String(value || "").trim());
-    if (!hasAnswer) {
-      setClientAnswerSubmitState((prev) => ({
-        ...prev,
-        [job.id]: {
-          status: "error",
-          message: "Add at least one answer before submitting."
-        }
-      }));
-      setPrequoteNotice("Add at least one clarification answer before submitting.");
-      return;
+    const key = answerBatchKey(normalized);
+    if (expectedBatchKey && expectedBatchKey !== key) return false;
+    const { complete, answers } = collectBatchAnswers(
+      normalized,
+      clientAnswerDrafts[key] || normalized.clientAnswers || {}
+    );
+    const notify = (status, message) => setClientAnswerSubmitState((prev) => ({ ...prev, [key]: { status, message } }));
+    if (!complete) {
+      notify("error", lang === "Cn" ? "请填完本批所有问题后再提交。" : "Answer every question before submitting.");
+      return false;
     }
-
-    let fallbackAnswerSaved = false;
     try {
-      setClientAnswerSubmitState((prev) => ({
-        ...prev,
-        [job.id]: {
-          status: "submitting",
-          message: "Saving your answers and checking the updated project…"
-        }
-      }));
+      notify("submitting", lang === "Cn" ? "正在提交全部答案…" : "Submitting all answers…");
       let response;
-      if (window.supabase && getSupabaseUrl() && getSupabaseKey() && !String(job.id).startsWith("LOCAL-")) {
+      const localDemo = user?.isDemo && String(job.id).startsWith("DEMO-") && !getSupabaseBrowserClient();
+      if (!String(job.id).startsWith("LOCAL-") && !localDemo) {
         const context = await getPortalSupabaseContext({ requireAuth: true });
         if (!context?.client)
           throw new Error("A signed-in client session is required to submit clarification answers.");
         response = await callWorkflowAi(context.client, {
           action: "reanalyze_intake_clarifications",
           jobId: job.id,
+          requestId: normalized.clarificationRequest?.id,
           answers
         });
-        if (response?.job) updateLocalReviewJob(job.id, response.job);
+        if (!response?.job) throw new Error("Unable to confirm submission.");
+        updateLocalReviewJob(job.id, response.job);
       } else {
         const resultJson = {
           ...safeJsonObject(job.result_json, {}),
@@ -6389,67 +6315,27 @@ function App() {
             : reanalysis.status === "clarification_required"
               ? `Answers saved. We checked the updated project and found ${remainingCount} item${remainingCount === 1 ? "" : "s"} for Cho to review.`
               : "Answers saved. Cho will review the project update.";
-      setClientAnswerDrafts((prev) => ({ ...prev, [job.id]: {} }));
-      setClientAnswerSubmitState((prev) => ({
-        ...prev,
-        [job.id]: {
-          status: "success",
-          message: successMessage.trim()
-        }
-      }));
-      setPrequoteNotice(`${normalized.projectName}: ${successMessage.trim()}`);
-      await loadPrequoteWorkspace();
-      await loadAdminOperationalData();
+      setClientAnswerDrafts((prev) => ({ ...prev, [key]: {} }));
+      notify("success", lang === "Cn" ? "全部答案已提交。" : successMessage);
+      setPrequoteNotice(normalized.projectName + ": " + successMessage);
     } catch (err) {
-      console.error("Client answer submission failed:", err);
-      const resultJson = {
-        ...safeJsonObject(job.result_json, {}),
-        client_answers: answers,
-        clarification_request: {
-          ...safeJsonObject(safeJsonObject(job.result_json, {}).clarification_request, {}),
-          status: "answered",
-          answered_at: new Date().toISOString()
-        },
-        clarification_workflow: {
-          version: 2,
-          status: "failed",
-          submitted_at: new Date().toISOString(),
-          bom_draft_ready: false,
-          error: String(err.message || err),
-          summary_en: "Client answers were saved, but re-analysis needs manual Cho review.",
-          summary_cn: "客户答案已保存，但重新分析未完成，需要 Cho 人工复核。"
-        }
-      };
-      try {
-        await persistIntakeJobUpdate(job, {
-          status: "needs_review",
-          step: "ai_reanalysis_failed",
-          review_status: "pending",
-          review_notes: "Client answers saved. Re-analysis requires manual Cho review.",
-          client_answers: answers,
-          result_json: resultJson
-        });
-        fallbackAnswerSaved = true;
-      } catch (saveError) {
-        console.error("Clarification answer fallback save failed:", saveError);
-      }
-      setClientAnswerSubmitState((prev) => ({
-        ...prev,
-        [job.id]: {
-          status: fallbackAnswerSaved ? "success" : "error",
-          message: fallbackAnswerSaved
-            ? "Answers were sent to Cho. Re-analysis needs manual review."
-            : `Answers could not be saved: ${err.message || err}`
-        }
-      }));
-      setPrequoteNotice(
-        fallbackAnswerSaved
-          ? "Answers were sent to Cho. Re-analysis needs manual review."
-          : `Answers could not be saved: ${err.message || err}`
+      // Only the server can close a sent batch. A failed or stale request must never
+      // overwrite newer questions or submit an incomplete draft from the browser.
+      const stale = err?.status === 409;
+      notify(
+        "error",
+        lang === "Cn"
+          ? stale
+            ? "这批问题已更新或已提交，请刷新订单查看最新状态。"
+            : "未能确认提交。答案仍在表格中，请稍后重试。"
+          : stale
+            ? "This batch changed or was submitted. Refresh the order for its latest status."
+            : "Could not confirm submission. Your answers are still in the form. Please try again."
       );
-      await loadPrequoteWorkspace().catch(() => {});
-      await loadAdminOperationalData().catch(() => {});
+      return false;
     }
+    await Promise.allSettled([loadPrequoteWorkspace(), loadAdminOperationalData()]);
+    return true;
   };
 
   // Listen to postMessage from child loading-ai
@@ -7349,8 +7235,9 @@ function App() {
           ) : (
             projectGroups.flatMap((group) =>
               group.jobs.map(({ job, normalized }, groupJobIndex) => {
-                const answers = clientAnswerDrafts[job.id] || normalized.clientAnswers || {};
-                const answerSubmitState = clientAnswerSubmitState[job.id] || {};
+                const key = answerBatchKey(normalized);
+                const answers = clientAnswerDrafts[key] || normalized.clientAnswers || {};
+                const answerSubmitState = clientAnswerSubmitState[key] || {};
                 const isSubmittingAnswers = answerSubmitState.status === "submitting";
                 const questions = normalized.activeQuestions;
 
@@ -7406,28 +7293,11 @@ function App() {
                             <label key={`${job.id}-question-${qidx}`} className="prequote-answer-field">
                               <span>{question}</span>
                               <textarea
-                                value={answers[qidx] || ""}
+                                value={answerAt(normalized, answers, qidx)}
                                 onChange={(e) =>
-                                  setClientAnswerDrafts((prev) => ({
-                                    ...prev,
-                                    [job.id]: {
-                                      ...(prev[job.id] || normalized.clientAnswers || {}),
-                                      [qidx]: e.target.value
-                                    }
-                                  }))
+                                  updateClientAnswerDraft(key, qidx, e.target.value, normalized.clientAnswers)
                                 }
-                                onInput={() =>
-                                  setClientAnswerSubmitState((prev) => {
-                                    if (prev[job.id]?.status === "submitting") return prev;
-                                    return {
-                                      ...prev,
-                                      [job.id]: {
-                                        status: "editing",
-                                        message: "Unsaved answer changes."
-                                      }
-                                    };
-                                  })
-                                }
+                                maxLength={5000}
                                 placeholder="Type the client answer for Cho..."
                                 disabled={isSubmittingAnswers}
                               />
@@ -7436,7 +7306,7 @@ function App() {
                           <button
                             className="btn-premium"
                             onClick={() => handleSubmitClientAnswers(job)}
-                            disabled={isSubmittingAnswers}
+                            disabled={isSubmittingAnswers || !collectBatchAnswers(normalized, answers).complete}
                             style={{
                               opacity: isSubmittingAnswers ? 0.72 : 1,
                               cursor: isSubmittingAnswers ? "wait" : "pointer"
@@ -7580,30 +7450,13 @@ function App() {
           setCurrentStageView("Marketing");
           window.scrollTo({ top: 0, behavior: "smooth" });
         }}
-        onAnswerChange={(jobId, questionIndex, value, savedAnswers) =>
-          setClientAnswerDrafts((previous) => ({
-            ...previous,
-            [jobId]: {
-              ...(previous[jobId] || savedAnswers || {}),
-              [questionIndex]: value
-            }
-          }))
+        onAnswerChange={updateClientAnswerDraft}
+        onAnswerInput={(key) =>
+          setClientAnswerSubmitState((prev) => (prev[key]?.status === "error" ? { ...prev, [key]: {} } : prev))
         }
-        onAnswerInput={(jobId) =>
-          setClientAnswerSubmitState((previous) => {
-            if (previous[jobId]?.status === "submitting") return previous;
-            return {
-              ...previous,
-              [jobId]: {
-                status: "editing",
-                message: lang === "Cn" ? "答案尚未提交。" : "Unsaved answer changes."
-              }
-            };
-          })
-        }
-        onSubmitAnswers={(jobId) => {
+        onSubmitAnswers={(jobId, key) => {
           const sourceJob = jobs.find((job) => String(job.id) === String(jobId));
-          return sourceJob ? handleSubmitClientAnswers(sourceJob) : Promise.resolve();
+          return sourceJob ? handleSubmitClientAnswers(sourceJob, key) : Promise.resolve(false);
         }}
         onReferenceImageUpload={uploadItemReferenceImage}
         onProjectCommand={handleClientProjectCommand}
@@ -7718,6 +7571,7 @@ function App() {
       completionDemoJob ||
       getOwnedClientProjectJobs().find((row) => row && String(row.id) === String(ffeAnalysisJobId));
     const extractedJob = rawJob ? normalizeReviewJob(rawJob) : null;
+    const batchKey = extractedJob && answerBatchKey(extractedJob);
 
     return (
       <ClientFfeIntake
@@ -7734,8 +7588,8 @@ function App() {
         confirming={ffeConfirmationSaving}
         rawJob={rawJob}
         extractedJob={extractedJob}
-        answers={(rawJob && clientAnswerDrafts[rawJob.id]) || extractedJob?.clientAnswers || {}}
-        answerState={(rawJob && clientAnswerSubmitState[rawJob.id]) || {}}
+        answers={(batchKey && clientAnswerDrafts[batchKey]) || extractedJob?.clientAnswers || {}}
+        answerState={(batchKey && clientAnswerSubmitState[batchKey]) || {}}
         projectName={intakeProjectName}
         delivery={rawJob?.result_json?.customer_delivery}
         notes={intakeAdditionalNotes}
@@ -7755,28 +7609,13 @@ function App() {
             delivery: rawJob?.result_json?.customer_delivery
           })
         }
-        onAnswerChange={(questionIndex, value, savedAnswers) => {
-          if (!rawJob) return;
-          setClientAnswerDrafts((previous) => ({
-            ...previous,
-            [rawJob.id]: {
-              ...(savedAnswers || {}),
-              ...(previous[rawJob.id] || {}),
-              [questionIndex]: value
-            }
-          }));
-        }}
-        onAnswerInput={() => {
-          if (!rawJob) return;
-          setClientAnswerSubmitState((previous) => ({
-            ...previous,
-            [rawJob.id]: {
-              status: "editing",
-              message: lang === "Cn" ? "答案尚未提交。" : "Unsaved answer changes."
-            }
-          }));
-        }}
-        onSubmitAnswers={() => (rawJob ? handleSubmitClientAnswers(rawJob) : Promise.resolve())}
+        onAnswerChange={(index, value, saved) => batchKey && updateClientAnswerDraft(batchKey, index, value, saved)}
+        onAnswerInput={() =>
+          setClientAnswerSubmitState((prev) =>
+            prev[batchKey]?.status === "error" ? { ...prev, [batchKey]: {} } : prev
+          )
+        }
+        onSubmitAnswers={() => rawJob && handleSubmitClientAnswers(rawJob, batchKey)}
         onOpenProject={handleConfirmFfeExtraction}
         onBack={() => {
           setClientPortalTab("Tracker");

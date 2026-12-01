@@ -71,7 +71,12 @@ const getClientCompletionQuestions = (job) => {
       questionIndex
     }));
   }
-  const requestedQuestions = Array.isArray(clarificationRequest?.questions) ? clarificationRequest.questions : [];
+  const requestedQuestions =
+    job?.reviewStatus === "revision_requested" && Array.isArray(job.activeQuestions)
+      ? job.activeQuestions
+      : Array.isArray(clarificationRequest?.questions)
+        ? clarificationRequest.questions
+        : [];
   if (requestedQuestions.length) {
     return requestedQuestions.map((question, questionIndex) => ({
       id: `${job?.id || "completion"}-Q${questionIndex + 1}`,
@@ -130,7 +135,7 @@ function ClientCompletion({
     !manualReviewRequired && (workflowStatus === "ready_for_approval" || (questions.length === 0 && items.length > 0));
   const answerValues = answers || {};
   const answeredCount = questions.filter((question) =>
-    String(answerValues[question.questionIndex] || answerValues[question.id] || "").trim()
+    String(answerValues[question.questionIndex] ?? answerValues[question.id] ?? "").trim()
   ).length;
   const isSubmitting = answerState?.status === "submitting";
 
@@ -263,7 +268,7 @@ function ClientCompletion({
           <div className="ffe-question-list">
             {questions.map((question, index) => {
               const item = getQuestionItem(question, job);
-              const answer = answerValues[question.questionIndex] || answerValues[question.id] || "";
+              const answer = answerValues[question.questionIndex] ?? answerValues[question.id] ?? "";
               return (
                 <label className="ffe-question-card" key={question.id || `${question.question}-${index}`}>
                   <span className="ffe-question-meta">
@@ -286,6 +291,7 @@ function ClientCompletion({
                       "Enter your answer, or say “Crafton to quote” / “To be decided”…"
                     )}
                     disabled={isSubmitting}
+                    maxLength={5000}
                   />
                 </label>
               );
@@ -313,7 +319,7 @@ function ClientCompletion({
               type="button"
               className="ffe-primary-button"
               onClick={onSubmitAnswers}
-              disabled={isSubmitting || answeredCount === 0}
+              disabled={isSubmitting || !questions.length || answeredCount !== questions.length}
             >
               {isSubmitting ? (
                 <LoaderCircle className="ffe-spin" size={18} aria-hidden="true" />
@@ -322,7 +328,7 @@ function ClientCompletion({
               )}
               {isSubmitting
                 ? t(lang, "正在更新项目…", "We are updating the project…")
-                : t(lang, "保存答案并检查资料", "Save answers and check details")}
+                : t(lang, "提交全部答案", "Submit all answers")}
             </button>
           </div>
         </div>

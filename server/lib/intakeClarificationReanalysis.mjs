@@ -1,4 +1,8 @@
 import { extractIntakeSource, getIntakeSourceKind } from "./intakeSourceReader.mjs";
+import {
+  legacyClarificationQuestions,
+  normalizeClarificationQuestions
+} from "../../shared/intakeClarificationQuestions.mjs";
 import { screenClientQuestions } from "../../shared/intakeQuestionCheck.mjs";
 import { queueConceptRevision } from "../../shared/clientProjectEditing.mjs";
 import { sameDrawingDimensions } from "./drawingDimensions.mjs";
@@ -53,6 +57,7 @@ export async function reanalyzeIntakeClarifications({
   supabase,
   user,
   jobId,
+  requestId,
   answers,
   modelRunner = requestClarificationReanalysis
 }) {
@@ -75,12 +80,19 @@ export async function reanalyzeIntakeClarifications({
   const result = objectValue(job.result_json);
   const normalizedAnswers = normalizeAnswerMap(answers);
   const request = normalizeClarificationRequest(result, job);
+  if (
+    job.review_status !== "revision_requested" ||
+    (request.raw.status && request.raw.status !== "sent") ||
+    (requestId && requestId !== request.raw.id)
+  ) {
+    throw httpError(409, "This question batch has changed or was already submitted. Refresh the order.");
+  }
   const answeredQuestions = request.items.map((item, index) => ({
     ...item,
-    answer: normalizedAnswers[String(index)] || normalizedAnswers[item.id] || ""
+    answer: normalizedAnswers[item.id] || normalizedAnswers[String(index)] || ""
   }));
-  if (!answeredQuestions.some((item) => item.answer)) {
-    throw httpError(400, "Add at least one clarification answer before submitting.");
+  if (!answeredQuestions.length || answeredQuestions.some((item) => !item.answer)) {
+    throw httpError(400, "Answer every question in this batch before submitting.");
   }
 
   const inProgressWorkflow = {
@@ -407,10 +419,11 @@ export function validateUpdatedDraft(result = {}) {
 export function normalizeClarificationRequest(result = {}, job = {}) {
   const raw = objectValue(result.clarification_request);
   const rawItems = Array.isArray(raw.items) ? raw.items : [];
-  const fallbackQuestions = uniqueStrings([
-    ...(Array.isArray(raw.questions) ? raw.questions : []),
-    ...(rawItems.length ? [] : Array.isArray(result.questions) ? result.questions : [])
-  ]);
+  const fallbackQuestions = rawItems.length
+    ? []
+    : raw.questions?.length
+      ? normalizeClarificationQuestions(raw.questions)
+      : legacyClarificationQuestions(result, job);
   const items = rawItems.length
     ? rawItems.map((item, index) => ({
         id: clean(item.id) || `${clean(raw.id || job.id || "request")}-Q${String(index + 1).padStart(2, "0")}`,
@@ -637,6 +650,7 @@ function buildFailedAnalysis({ result, request, answeredQuestions, sourceEvidenc
 function normalizeAnswerMap(value) {
   return Object.fromEntries(
     Object.entries(objectValue(value))
+      .filter(([, answer]) => typeof answer === "string")
       .map(([key, answer]) => [clean(key), clean(answer).slice(0, 5000)])
       .filter(([key, answer]) => key && answer)
   );

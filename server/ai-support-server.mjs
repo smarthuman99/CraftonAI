@@ -172,6 +172,7 @@ const server = http.createServer(async (req, res) => {
           supabase,
           user,
           jobId: body.jobId,
+          requestId: body.requestId,
           answers: body.answers
         });
       } else if (body.action === "attach_intake_item_reference") {

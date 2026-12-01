@@ -7,6 +7,8 @@ import { deriveProjectLifecycle } from "../projectLifecycle.js";
 import { customerServiceError } from "../customerServiceCopy.js";
 import ClientProjectEditor from "./ClientProjectEditor.jsx";
 import ProjectDrawingDownload from "./ProjectDrawingDownload.jsx";
+import { answerAt, answerBatchKey, collectBatchAnswers } from "../intakeAnswerBatch.mjs";
+import { customerItemRef, intakeFurnitureName } from "../intakeItemIdentity.mjs";
 import { drawingExportPlan } from "../drawingExportPlan.mjs";
 
 const copy = (lang, cn, en) => (lang === "Cn" ? cn : en);
@@ -736,25 +738,19 @@ function ItemTrackingSheet({ lang, project, job, item, onOpenDrawing, onClose })
 function ProjectActionSheet({
   lang,
   project,
-  sheet,
-  questionCursor,
+  batch,
   answerDrafts,
   answerStates,
-  onQuestionCursorChange,
   onAnswerChange,
   onAnswerInput,
   onSubmitAnswers,
   onClose
 }) {
-  if (!sheet?.entries?.length) return null;
-
-  const action = sheet.entries[Math.min(questionCursor, sheet.entries.length - 1)];
-  const answers = answerDrafts[action.job.id] || action.job.clientAnswers || {};
-  const submitState = answerStates[action.job.id] || {};
+  const { job, entries, key } = batch;
+  const answers = answerDrafts[key] || job.clientAnswers || {};
+  const submitState = answerStates[key] || {};
   const isSubmitting = submitState.status === "submitting";
-  const itemName = sheet.item ? (lang === "Cn" ? sheet.item.typeCn : sheet.item.typeEn) : project.projectName;
-  const itemImage = sheet.item ? sheet.item.imageUrl || action.job.previewUrl : getProjectImage(project);
-  const itemSku = sheet.item ? getItemSku(project, action.job, sheet.item) : "";
+  const { count, complete } = collectBatchAnswers(job, answers);
 
   return (
     <div
@@ -771,11 +767,7 @@ function ProjectActionSheet({
         aria-labelledby="cho-project-action-sheet-title"
       >
         <header className="cho-project-action-sheet-header">
-          <span className="cho-client-kicker">
-            {sheet.scope === "item"
-              ? copy(lang, "家具确认事项", "LINE ITEM ACTION")
-              : copy(lang, "项目确认事项", "PROJECT ACTION")}
-          </span>
+          <span className="cho-client-kicker">{copy(lang, "客户回复", "CLIENT REPLY")}</span>
           <button
             type="button"
             className="cho-project-action-sheet-close"
@@ -787,64 +779,39 @@ function ProjectActionSheet({
         </header>
 
         <div className="cho-project-action-sheet-identity">
-          {itemImage && <ProductImage src={itemImage} alt={itemName} />}
           <div>
-            <h2 id="cho-project-action-sheet-title">{itemName}</h2>
-            <p>
-              {sheet.scope === "item" && sheet.item
-                ? [
-                    itemSku,
-                    `${copy(lang, "数量", "Qty")} ${sheet.item.qtyDisplay || sheet.item.qty || action.job.quantityText || "-"}`
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")
-                : `${copy(lang, "项目", "Project")} · #${String(project.projectId || action.job.id)
-                    .slice(0, 8)
-                    .toUpperCase()}`}
-            </p>
+            <h2 id="cho-project-action-sheet-title">{copy(lang, "回复订单问题", "Answer order questions")}</h2>
+            <p>{[project.projectName, job.fileName].filter(Boolean).join(" · ")}</p>
           </div>
         </div>
 
-        <div className="cho-project-action-sheet-progress">
+        <div className="cho-project-action-sheet-progress" role="status">
           <span>
-            {copy(lang, "问题", "Question")} {questionCursor + 1} / {sheet.entries.length}
+            {copy(lang, "已填写", "Answered")} {count} / {entries.length}
           </span>
-          {sheet.entries.length > 1 && (
-            <div>
-              <button
-                type="button"
-                onClick={() => onQuestionCursorChange(Math.max(questionCursor - 1, 0))}
-                disabled={questionCursor === 0}
-              >
-                <i className="fa-solid fa-arrow-left" aria-hidden="true"></i>
-                <span className="sr-only">{copy(lang, "上一条", "Previous question")}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onQuestionCursorChange(Math.min(questionCursor + 1, sheet.entries.length - 1))}
-                disabled={questionCursor === sheet.entries.length - 1}
-              >
-                <i className="fa-solid fa-arrow-right" aria-hidden="true"></i>
-                <span className="sr-only">{copy(lang, "下一条", "Next question")}</span>
-              </button>
-            </div>
-          )}
+          <span>{copy(lang, "填完后统一提交", "Submit when all are answered")}</span>
         </div>
-
-        <label className="cho-project-action-sheet-question">
-          <span>{copy(lang, "需要您的确认", "QUESTION")}</span>
-          <strong>{action.question}</strong>
-          <textarea
-            value={answers[action.questionIndex] || ""}
-            onChange={(event) =>
-              onAnswerChange(action.job.id, action.questionIndex, event.target.value, action.job.clientAnswers)
-            }
-            onInput={() => onAnswerInput(action.job.id)}
-            placeholder={copy(lang, "输入或选择您的答案…", "Select or type your answer…")}
-            disabled={isSubmitting}
-            autoFocus
-          />
-        </label>
+        {entries.map(({ questionIndex, question, item }) => (
+          <label key={questionIndex} className="cho-project-action-sheet-question">
+            <span>
+              {questionIndex + 1} ·{" "}
+              {item
+                ? [customerItemRef(item), intakeFurnitureName(item, job.items.indexOf(item), lang)]
+                    .filter(Boolean)
+                    .join(" · ")
+                : copy(lang, "项目资料", "Project detail")}
+            </span>
+            <strong>{question}</strong>
+            <textarea
+              value={answerAt(job, answers, questionIndex)}
+              onChange={(event) => onAnswerChange(key, questionIndex, event.target.value, job.clientAnswers)}
+              onInput={() => onAnswerInput(key)}
+              placeholder={copy(lang, "填写您的答案", "Enter your answer")}
+              disabled={isSubmitting}
+              maxLength={5000}
+            />
+          </label>
+        ))}
 
         <footer className="cho-project-action-sheet-footer">
           {submitState.message && (
@@ -856,19 +823,14 @@ function ProjectActionSheet({
             type="button"
             className="cho-client-button primary"
             onClick={async () => {
-              await onSubmitAnswers(action.job.id);
-              onClose();
+              if (await onSubmitAnswers(job.id, key)) onClose();
             }}
-            disabled={isSubmitting || !String(answers[action.questionIndex] || "").trim()}
+            disabled={isSubmitting || !complete}
           >
-            {isSubmitting
-              ? copy(lang, "保存中…", "Saving…")
-              : submitState.status === "success"
-                ? copy(lang, "已保存", "Answer saved")
-                : copy(lang, "保存答案", "Save answer")}
+            {isSubmitting ? copy(lang, "正在提交…", "Submitting…") : copy(lang, "提交全部答案", "Submit all answers")}
           </button>
           <button type="button" className="cho-client-button secondary" onClick={onClose}>
-            {copy(lang, "取消", "Cancel")}
+            {copy(lang, "关闭", "Close")}
           </button>
         </footer>
       </section>
@@ -901,7 +863,6 @@ function ClientProjectDetail({
   const [drawingDownloadState, setDrawingDownloadState] = useState({ status: "", message: "" });
   const [actionSheet, setActionSheet] = useState(null);
   const [trackingSheet, setTrackingSheet] = useState(null);
-  const [actionQuestionCursor, setActionQuestionCursor] = useState(0);
   const [secondaryPanel, setSecondaryPanel] = useState("");
   const [referenceCandidate, setReferenceCandidate] = useState(null);
   const [referenceUploadStates, setReferenceUploadStates] = useState({});
@@ -945,12 +906,12 @@ function ClientProjectDetail({
   const status = getProjectStatus(project, lang);
   const totalPieces = project.jobs.reduce((total, job) => total + getJobQuantity(job), 0);
   const actionMap = useMemo(() => {
-    const projectEntries = [];
+    const batches = [];
     const itemEntries = new Map();
 
     project.jobs.filter(isActionNeeded).forEach((job) => {
       const jobItems = projectItems.filter(({ job: itemJob }) => String(itemJob.id) === String(job.id));
-      getActionQuestions(job, lang).forEach((question, questionIndex) => {
+      const entries = getActionQuestions(job, lang).map((question, questionIndex) => {
         const requestItem = job.clarificationRequest?.items?.[questionIndex];
         const scopedItem =
           requestItem?.scope === "item" &&
@@ -969,22 +930,17 @@ function ClientProjectDetail({
                 (scoredMatches.length === 1 || scoredMatches[0].score > scoredMatches[1].score)
               ? [scoredMatches[0].candidate]
               : [];
-        const entry = { job, question, questionIndex };
-
-        if (matches.length === 1) {
-          const key = `${job.id}-${matches[0].item.id}`;
-          itemEntries.set(key, [...(itemEntries.get(key) || []), entry]);
-        } else {
-          projectEntries.push(entry);
+        const item = matches[0]?.item;
+        if (item) {
+          const itemKey = job.id + "-" + item.id;
+          itemEntries.set(itemKey, (itemEntries.get(itemKey) || 0) + 1);
         }
+        return { question, questionIndex, item };
       });
+      if (entries.length) batches.push({ job, key: answerBatchKey(job), entries });
     });
 
-    return {
-      projectEntries,
-      itemEntries,
-      total: projectEntries.length + [...itemEntries.values()].reduce((sum, entries) => sum + entries.length, 0)
-    };
+    return { batches, itemEntries, total: batches.reduce((sum, batch) => sum + batch.entries.length, 0) };
   }, [lang, project.jobs, projectItems]);
   const actionCount = actionMap.total;
   const deliveryDate = getProjectDeliveryDate(project);
@@ -1074,10 +1030,7 @@ function ClientProjectDetail({
     }
   ];
 
-  const openActionSheet = (nextSheet) => {
-    setActionQuestionCursor(0);
-    setActionSheet(nextSheet);
-  };
+  const activeBatch = actionMap.batches.find((batch) => batch.key === actionSheet);
 
   const referenceState = (itemKey) => referenceUploadStates[itemKey] || { status: "", message: "" };
 
@@ -1223,7 +1176,7 @@ function ClientProjectDetail({
   }, [drawingPreview?.url]);
 
   useEffect(() => {
-    if (!actionSheet) return undefined;
+    if (!activeBatch) return undefined;
     const previousOverflow = document.body.style.overflow;
     const handleKeyDown = (event) => {
       if (event.key === "Escape") setActionSheet(null);
@@ -1234,7 +1187,7 @@ function ClientProjectDetail({
       document.body.style.overflow = previousOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [actionSheet]);
+  }, [activeBatch]);
 
   useEffect(() => {
     if (!initialTrackingId) return;
@@ -1340,21 +1293,20 @@ function ClientProjectDetail({
                 </button>
               </>
             )}
-            {actionMap.projectEntries.length > 0 && (
+            {actionMap.batches.map((batch) => (
               <button
                 type="button"
                 className="cho-project-context-action"
-                onClick={() =>
-                  openActionSheet({
-                    scope: "project",
-                    entries: actionMap.projectEntries
-                  })
-                }
+                key={batch.key}
+                onClick={() => setActionSheet(batch.key)}
               >
-                <span>{copy(lang, "项目确认", "Project action")}</span>
-                <small>{actionMap.projectEntries.length}</small>
+                <span>
+                  {copy(lang, "回复订单问题", "Answer order questions")}
+                  {actionMap.batches.length > 1 && batch.job.fileName ? " · " + batch.job.fileName : ""}
+                </span>
+                <small>{batch.entries.length}</small>
               </button>
-            )}
+            ))}
             <span className={`cho-project-status-pill tone-${status.tone}`}>{status.label}</span>
           </div>
         </header>
@@ -1402,7 +1354,7 @@ function ClientProjectDetail({
             {itemPage.rows.map(({ job, item }) => {
               const itemKey = `${job.id}-${item.id}`;
               const itemIndex = job.items.indexOf(item);
-              const itemActions = actionMap.itemEntries.get(itemKey) || [];
+              const itemActions = actionMap.itemEntries.get(itemKey) || 0;
               const itemName = lang === "Cn" ? item.typeCn : item.typeEn;
               const itemSku = getItemSku(project, job, item);
               const itemStatus = getOrderStatus(job, lang);
@@ -1415,11 +1367,7 @@ function ClientProjectDetail({
               );
               const drawingIsFormal = Boolean(approvedSupplierDrawing) || isManufacturingDrawing(drawing);
               return (
-                <div
-                  className={`cho-project-table-row${itemActions.length ? " has-action" : ""}`}
-                  role="row"
-                  key={itemKey}
-                >
+                <div className={`cho-project-table-row${itemActions ? " has-action" : ""}`} role="row" key={itemKey}>
                   <div className="cho-project-item" role="cell" data-label={copy(lang, "产品", "Item")}>
                     <ItemReferenceImageControl
                       lang={lang}
@@ -1568,18 +1516,9 @@ function ClientProjectDetail({
                         {copy(lang, "编辑家具", "Edit item")}
                       </button>
                     )}
-                    {itemActions.length ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openActionSheet({
-                            scope: "item",
-                            item,
-                            entries: itemActions
-                          })
-                        }
-                      >
-                        {copy(lang, "待处理", "Need action")} · {itemActions.length}
+                    {itemActions ? (
+                      <button type="button" onClick={() => setActionSheet(answerBatchKey(job))}>
+                        {copy(lang, "待处理", "Need action")} · {itemActions}
                       </button>
                     ) : (
                       <span className={`cho-project-row-status tone-${itemStatus.tone}`}>{itemStatus.label}</span>
@@ -1815,19 +1754,28 @@ function ClientProjectDetail({
           </div>,
           document.body
         )}
-      {actionSheet &&
+      {activeBatch &&
         createPortal(
           <ProjectActionSheet
             lang={lang}
             project={project}
-            sheet={actionSheet}
-            questionCursor={actionQuestionCursor}
+            batch={activeBatch}
             answerDrafts={answerDrafts}
             answerStates={answerStates}
-            onQuestionCursorChange={setActionQuestionCursor}
             onAnswerChange={onAnswerChange}
             onAnswerInput={onAnswerInput}
-            onSubmitAnswers={onSubmitAnswers}
+            onSubmitAnswers={async (jobId, key) => {
+              const sent = await onSubmitAnswers(jobId, key);
+              if (sent)
+                setEditMessage(
+                  copy(
+                    lang,
+                    "全部答案已提交给 Crafton 复核。",
+                    "All answers have been submitted to Crafton for review."
+                  )
+                );
+              return sent;
+            }}
             onClose={() => setActionSheet(null)}
           />,
           document.body

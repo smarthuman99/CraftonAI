@@ -53,6 +53,11 @@ export default function IntakeReplyReview({
   const focusItem = (row) => initialItem && row.item_id === initialItem;
   const sortedDrafts = [...draftRows].sort((a, b) => Number(Boolean(focusItem(b))) - Number(Boolean(focusItem(a))));
   const recordedDrafts = sortedDrafts.filter((r) => !r.suggested);
+  const lastAnswers = Array.isArray(record.answers) && record.request_id === view.roundId ? record.answers : [];
+  const unansweredKeys = new Set(lastAnswers.filter((r) => !r.answer?.trim()).map(questionKey));
+  const previousUnanswered = lastAnswers.some((r) => r.answer?.trim())
+    ? recordedDrafts.filter((row) => unansweredKeys.has(row.key))
+    : [];
   const suggestions = sortedDrafts.filter((r) => r.suggested);
   const chosen = draftRows
     .filter((r) => checked.includes(r.key))
@@ -268,6 +273,19 @@ export default function IntakeReplyReview({
       </section>
       {isDraft && (
         <div className="order-question-compose">
+          {previousUnanswered.length > 0 && (
+            <button
+              type="button"
+              className="evidence-secondary"
+              disabled={busy}
+              onClick={() => setChecked(previousUnanswered.map((row) => row.key))}
+            >
+              {t(
+                `选择上轮未答的 ${previousUnanswered.length} 条问题`,
+                `Select ${previousUnanswered.length} unanswered from last round`
+              )}
+            </button>
+          )}
           {recordedDrafts.length > 0 && (
             <fieldset disabled={busy}>
               <legend>{t("待提问", "Questions to ask")}</legend>
