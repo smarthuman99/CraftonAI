@@ -274,6 +274,7 @@ export function buildEditPlan(
     guardDraft = false,
     syncSpecs = false,
     outcome = "saved";
+  let furnitureJob;
   const addRequest = (job, request) => {
     const requests = job.result_json?.client_change_requests || [];
     if (
@@ -317,6 +318,30 @@ export function buildEditPlan(
         }
       });
     }
+  } else if (command.operation === "add_item") {
+    if (!image?.reference_file_id || !image.image_storage_path) throw editError("Choose a furniture photo.");
+    if (!text(command.fields?.dimensions)) throw editError("Enter the furniture dimensions and units.");
+    const job = { id: requestId };
+    const identity = preserveItemIdentity(project, job, { id: image.reference_file_id }, 0);
+    const item = applyItemFields(identity, command.fields, { at, actorId, image });
+    item.technical_drawing.regeneration_reason = "client_addition";
+    furnitureJob = {
+      id: job.id,
+      fileId: image.reference_file_id,
+      client_import_state: requiresReview ? "preview" : "merged",
+      result_json: {
+        source_mode: "client_furniture",
+        project: { name: project.name, destination: project.client_contact || "" },
+        items: requiresReview ? [] : [item],
+        ...(requiresReview && {
+          client_change_requests: [
+            { id: requestId, kind: "addition", status: "pending", actor_id: actorId, created_at: at, proposed: item }
+          ]
+        })
+      }
+    };
+    guardDraft = !requiresReview;
+    outcome = requiresReview ? "requested" : "added";
   } else if (command.operation === "edit_item") {
     const job = getJob(command.jobId),
       index = command.itemIndex;
@@ -337,7 +362,11 @@ export function buildEditPlan(
     }
   } else if (command.operation === "confirm_import") {
     const job = getJob(command.jobId);
-    if (job.client_import_state !== "preview" || job.status !== "needs_review")
+    if (
+      job.result_json?.source_mode === "client_furniture" ||
+      job.client_import_state !== "preview" ||
+      job.status !== "needs_review"
+    )
       throw editError("This file is not ready for confirmation.", 409);
     const source = job.result_json?.items || [];
     if (!Array.isArray(command.choices) || command.choices.length !== source.length)
@@ -451,7 +480,10 @@ export function buildEditPlan(
     const request = requests.find((r) => r.id === command.requestId);
     if (!request || !["pending", "in_review"].includes(request.status))
       throw editError("This change request is no longer open.", 409);
-    if (command.status === "resolved") {
+    const addition = request.kind === "addition";
+    if (addition && (job.result_json?.source_mode !== "client_furniture" || job.client_import_state !== "preview"))
+      throw editError("This furniture request has already been reviewed.", 409);
+    if (command.status === "resolved" && !addition) {
       const approvedItems = jobs
         .filter(
           (entry) =>
@@ -487,11 +519,16 @@ export function buildEditPlan(
       }
     }
     const resolvedImport = command.status === "resolved" && request.kind === "import";
+    const acceptedAddition = addition && command.status === "resolved";
+    if (acceptedAddition) furnitureJob = { id: job.id };
     patchJob(job, {
       ...(resolvedImport ? { client_import_state: "merged" } : {}),
+      ...(acceptedAddition && { client_import_state: "merged", step: "cho_review", review_status: "pending" }),
+      ...(addition && command.status === "declined" && { client_import_state: "discarded" }),
       result_json: {
         ...job.result_json,
         ...(resolvedImport ? { source_items: job.result_json.items, items: [] } : {}),
+        ...(acceptedAddition && { items: [request.proposed] }),
         client_change_requests: requests.map((r) =>
           r.id === command.requestId
             ? {
@@ -510,5 +547,5 @@ export function buildEditPlan(
       }
     });
   } else throw editError("Unsupported project operation.");
-  return { projectPatch, patches: [...patches.values()], guardDraft, syncSpecs, outcome };
+  return { projectPatch, patches: [...patches.values()], guardDraft, syncSpecs, outcome, furnitureJob };
 }

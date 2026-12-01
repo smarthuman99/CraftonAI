@@ -56,6 +56,11 @@ test("project edit migration and transactions against isolated PostgreSQL", asyn
   );
   await db.exec(migration);
   await db.exec(migration); // Idempotent installation.
+  const furnitureMigration = await fs.readFile(
+    new URL("../../supabase/migrations/20261201_client_furniture_addition.sql", import.meta.url),
+    "utf8"
+  );
+  await db.exec(furnitureMigration);
   const seed = async () => {
     await db.exec(
       "TRUNCATE projects, intake_files, intake_jobs, specifications, payments, rfq_batches, supplier_quotes, approvals, workflow_events CASCADE"
@@ -100,6 +105,87 @@ test("project edit migration and transactions against isolated PostgreSQL", asyn
       { operation: "edit_item", jobId, itemIndex: 0, fields: { ...itemFields(item), quantity: "8" } },
       { actorId: owner, requestId: "req-1" }
     );
+
+  const addJobId = "66666666-6666-4666-8666-666666666666";
+  const addPlan = (state) =>
+    buildEditPlan(
+      state,
+      {
+        operation: "add_item",
+        fields: { name: "Dining chair", quantity: 3, dimensions: "600 × 580 × 800 mm", material: "Oak" }
+      },
+      {
+        actorId: owner,
+        requestId: addJobId,
+        image: {
+          reference_file_id: fileId,
+          image_storage_path: owner + "/chair.png",
+          image_storage_bucket: "intake-files"
+        }
+      }
+    );
+  const commitFurniture = (state, plan, operation) =>
+    db.query("SELECT commit_client_furniture_line($1,$2,$3,$4,$5,$6,$7,$8,$9)", [
+      projectId,
+      owner,
+      state.project.client_edit_revision,
+      JSON.stringify(state.jobs.map(({ id, updated_at }) => ({ id, updated_at }))),
+      JSON.stringify(plan.patches),
+      plan.guardDraft,
+      owner,
+      operation,
+      JSON.stringify(plan.furnitureJob)
+    ]);
+  await t.test(
+    "manual line and photo enter the BOM and drawing queue once, independently of the FF&E source",
+    async () => {
+      await seed();
+      const state = await workspace(),
+        plan = addPlan(state);
+      await commitFurniture(state, plan, "add_item");
+      const saved = await workspace(),
+        added = saved.jobs.find((j) => j.id === addJobId);
+      assert.deepEqual(saved.jobs.find((j) => j.id === jobId).result_json, state.jobs[0].result_json);
+      const [{ item: addedItem }] = technicalDrawingPendingItems(added);
+      assert.equal(addedItem.quantity, 3);
+      assert.equal(addedItem.reference_file_id, fileId);
+      assert.equal(addedItem.technical_drawing.regeneration_reason, "client_addition");
+      assert.equal(added.intake_file_id, fileId);
+      assert.equal(added.client_import_state, "merged");
+      assert.deepEqual((await db.query("SELECT quantity FROM specifications")).rows, [{ quantity: 3 }]);
+      await assert.rejects(commitFurniture(state, plan, "add_item"), /EDIT_CONFLICT/);
+    }
+  );
+  await t.test("a late quote protects the existing BOM and a reviewed addition only queues on acceptance", async () => {
+    await seed();
+    const state = await workspace();
+    await db.query("INSERT INTO supplier_quotes(project_id) VALUES($1)", [projectId]);
+    await assert.rejects(commitFurniture(state, addPlan(state), "add_item"), /EDIT_REVIEW_REQUIRED/);
+    state.requiresReview = true;
+    await commitFurniture(state, addPlan(state), "add_item");
+    const pending = await workspace(),
+      job = pending.jobs.find((j) => j.id === addJobId);
+    assert.equal(job.client_import_state, "preview");
+    assert.deepEqual(technicalDrawingPendingItems(job), []);
+    assert.equal((await db.query("SELECT * FROM specifications")).rows.length, 0);
+    const response = {
+      operation: "review_request",
+      jobId: job.id,
+      requestId: addJobId,
+      status: "resolved",
+      note: "Schedule reviewed."
+    };
+    assert.throws(() => buildEditPlan(pending, response, { actorId: owner }), /Only Crafton staff/);
+    await commitFurniture(
+      pending,
+      buildEditPlan(pending, response, { staff: true, actorId: owner }),
+      response.operation
+    );
+    const approved = (await workspace()).jobs.find((j) => j.id === addJobId);
+    assert.equal(approved.result_json.client_change_requests[0].status, "resolved");
+    assert.equal(technicalDrawingPendingItems(approved).length, 1);
+    assert.deepEqual((await db.query("SELECT quantity FROM specifications")).rows, [{ quantity: 3 }]);
+  });
 
   await t.test("draft edit synchronises the full BOM and keeps payments", async () => {
     await seed();

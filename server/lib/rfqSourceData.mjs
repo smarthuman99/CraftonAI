@@ -91,7 +91,8 @@ export function mergeProjectIntakeJobs(jobs = []) {
     .map((job) => ({
       job,
       result: job.result_json && typeof job.result_json === "object" ? job.result_json : job
-    }));
+    }))
+    .sort((a, b) => Number(a.result.source_mode === "client_furniture") - Number(b.result.source_mode === "client_furniture"));
   if (!results.length) return null;
 
   const base = results[0].result || {};

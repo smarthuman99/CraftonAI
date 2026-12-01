@@ -739,7 +739,10 @@ const buildProjectGroupsFromJobs = (jobs = []) => {
   return Array.from(groups.values()).map((group) => ({
     ...group,
     pendingImports: jobs.filter(
-      (job) => job.project_id === group.projectId && ["processing", "preview"].includes(job.client_import_state)
+      (job) =>
+        job.project_id === group.projectId &&
+        job.result_json?.source_mode !== "client_furniture" &&
+        ["processing", "preview"].includes(job.client_import_state)
     ).length,
     openChangeRequests: jobs
       .filter((job) => job.project_id === group.projectId)
@@ -751,7 +754,13 @@ const buildProjectGroupsFromJobs = (jobs = []) => {
           ).length,
         0
       ),
-    jobs: group.jobs.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+    jobs: group.jobs.sort((a, b) => {
+      const aAdded = a.sourceMode === "client_furniture",
+        bAdded = b.sourceMode === "client_furniture";
+      if (aAdded !== bAdded) return aAdded ? 1 : -1;
+      const byDate = new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+      return aAdded ? -byDate : byDate;
+    })
   }));
 };
 
@@ -7437,7 +7446,7 @@ function App() {
         imports: [],
         documents: []
       };
-      if (body.operation === "read") return workspace;
+      if (body.operation === "read" || body.operation === "prepare_add") return workspace;
       if (body.operation === "queue_file" || body.referenceFileId)
         throw new Error("File uploads require a signed-in project account. This is a demo project.");
       if (body.version !== workspace.version) throw new Error("Project details changed. Reload the latest details.");
@@ -7462,7 +7471,7 @@ function App() {
       return { ok: true, outcome: plan.outcome };
     }
     const result = await callWorkflowAi(context.client, { ...body, action: "client_project_edit" });
-    if (body.operation !== "read") {
+    if (body.operation !== "read" && body.operation !== "prepare_add") {
       if (prequoteWorkspaceLoadRef.current) await prequoteWorkspaceLoadRef.current;
       await loadPrequoteWorkspace({ background: true });
     }

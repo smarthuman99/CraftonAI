@@ -325,6 +325,7 @@ function dimensionsBlock(item) {
 function drawingBasis(item, formal) {
   if (formal) return "SUPPLIER CAD / SHOP DRAWING";
   if (item.technical_drawing?.regeneration_reason === "dimensions_changed") return "REVISED DIMENSIONS · CONCEPT";
+  if (item.technical_drawing?.regeneration_reason === "client_addition") return "CLIENT SPECIFICATION · CONCEPT";
   return item.dimension_revision?.confirmed_text === item.dimensions_text
     ? "CONFIRMED REVISION · CONCEPT"
     : "CLIENT FF&amp;E · CONCEPT";
@@ -684,7 +685,7 @@ export async function generateTechnicalDrawingForItem({ supabase, job, result, i
         ? "user_confirmed_revision"
         : previous.regeneration_reason === "dimensions_changed"
           ? "revised_specification"
-          : "client_ffe",
+          : result.source_mode === "client_furniture" ? "client_specification" : "client_ffe",
     dimension_annotations: {
       ...dimensions,
       view_scope: drawingViewDimensions(dimensions).scope || "overall",

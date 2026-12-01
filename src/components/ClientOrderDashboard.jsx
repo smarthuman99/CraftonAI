@@ -896,6 +896,7 @@ function ClientProjectDetail({
 }) {
   const [editTarget, setEditTarget] = useState(null);
   const [editMessage, setEditMessage] = useState("");
+  const [addition, setAddition] = useState(null);
   const [drawingPreview, setDrawingPreview] = useState(null);
   const [drawingDownloadState, setDrawingDownloadState] = useState({ status: "", message: "" });
   const [actionSheet, setActionSheet] = useState(null);
@@ -931,6 +932,15 @@ function ClientProjectDetail({
     [projectItems, project, lang]
   );
   const itemPage = usePaginatedRows(projectItems, { resetKey: project.key });
+  const { pageSize, setPage } = itemPage;
+  useEffect(() => {
+    if (!addition?.itemId) return;
+    const index = projectItems.findIndex(({ item }) => item.id === addition.itemId);
+    if (index >= 0) {
+      setPage(Math.floor(index / pageSize));
+      setAddition((current) => ({ ...current, itemId: null }));
+    }
+  }, [addition, projectItems, pageSize, setPage]);
   const projectStage = getProjectStage(project);
   const status = getProjectStatus(project, lang);
   const totalPieces = project.jobs.reduce((total, job) => total + getJobQuantity(job), 0);
@@ -1579,9 +1589,27 @@ function ClientProjectDetail({
               );
             })}
           </div>
+          <PaginationControls pagination={itemPage} lang={lang} />
+          {onProjectCommand &&
+            onProjectFileUpload &&
+            project.projectId &&
+            project.jobs.every((job) => !job.projectLifecycleStatus || job.projectLifecycleStatus === "active") && (
+              <div className="client-furniture-list-footer">
+                <button
+                  type="button"
+                  className="client-project-tool"
+                  onClick={() => {
+                    setAddition(null);
+                    setEditTarget({ mode: "add" });
+                  }}
+                >
+                  <span aria-hidden="true">＋</span>
+                  {copy(lang, "添加家具", "Add furniture")}
+                </button>
+                {addition?.message && <span role="status">{addition.message}</span>}
+              </div>
+            )}
         </section>
-
-        <PaginationControls pagination={itemPage} lang={lang} />
         <section
           className="cho-project-secondary-disclosures"
           aria-label={copy(lang, "项目次要资料", "Project details")}
@@ -1758,8 +1786,8 @@ function ClientProjectDetail({
                         )
                       : copy(
                           lang,
-                          "此为根据客户 FF&E 图片与尺寸生成的概念参考，只用于沟通外观，不能用于开料或生产。选定供应商后，将由供应商 CAD／施工图新版本取代。",
-                          "This concept was generated from submitted FF&E images and dimensions for visual communication only. It must not be used for manufacture; an approved supplier CAD/shop-drawing revision will replace it after supplier appointment."
+                          "这张概念图根据您提交的图片和尺寸生成，供沟通外观使用。开料和生产请以供应商后续提交并获批的施工图为准。",
+                          "This concept drawing uses your reference images and dimensions to show the appearance of the piece. Manufacture requires an approved supplier shop drawing."
                         )}
                   </p>
                   <span className={`cho-drawing-download-status is-${drawingDownloadState.status}`} aria-live="polite">
@@ -1848,7 +1876,11 @@ function ClientProjectDetail({
           onCommand={onProjectCommand}
           onUpload={onProjectFileUpload}
           onClose={() => setEditTarget(null)}
-          onSaved={setEditMessage}
+          onSaved={(message, result) => {
+            if (editTarget.mode === "add")
+              setAddition({ message, itemId: result.outcome === "added" ? result.itemId : null });
+            else setEditMessage(message);
+          }}
         />
       )}
     </main>

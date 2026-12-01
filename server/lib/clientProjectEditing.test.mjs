@@ -325,3 +325,70 @@ test("version detects independent changes and stale commands never reach commit"
   );
   assert.equal(commits, 0);
 });
+
+test("a furniture submission validates its private photo and safely replays a lost response", async () => {
+  const state = base();
+  const file = {
+    id: "photo",
+    user_id: project.user_id,
+    file_size: 68,
+    storage_bucket: "intake-files",
+    storage_path: project.user_id + "/chair.png",
+    project_id: project.id
+  };
+  let writes = 0;
+  const supabase = {
+    from(table) {
+      const data = { projects: project, intake_jobs: state.jobs, intake_files: file }[table] || [];
+      const query = {
+        select: () => query,
+        eq: () => query,
+        order: () => query,
+        range: () => query,
+        maybeSingle: () => query,
+        then: (resolve) => resolve({ data, count: 0 })
+      };
+      return query;
+    },
+    storage: {
+      from: () => ({
+        download: async () => ({
+          data: new Blob([
+            Buffer.from(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO5WDoQAAAAASUVORK5CYII=",
+              "base64"
+            )
+          ])
+        })
+      })
+    },
+    rpc: async (name, args) => {
+      assert.equal(name, "commit_client_furniture_line");
+      assert.equal(args.p_guard_draft, true);
+      const job = args.p_furniture_job;
+      state.jobs.push({ ...job, user_id: project.user_id, intake_file_id: job.fileId });
+      writes++;
+      return { error: null };
+    }
+  };
+  const command = {
+    supabase,
+    user: { id: project.user_id },
+    body: {
+      projectId: project.id,
+      operation: "add_item",
+      referenceFileId: file.id,
+      fields: { name: "Dining chair", quantity: 2, dimensions: "600 × 580 × 800 mm" }
+    }
+  };
+  file.project_id = "other-project";
+  await assert.rejects(clientProjectCommand(command), /not available/);
+  file.project_id = project.id;
+  const response = await clientProjectCommand(command);
+  assert.deepEqual(response, { ok: true, outcome: "added", itemId: file.id });
+  assert.deepEqual(await clientProjectCommand(command), response);
+  assert.equal(writes, 1);
+  const rfq = mergeProjectIntakeJobs([...state.jobs].reverse());
+  assert.deepEqual(rfq.items.map((item) => item.id), ["chair", "table", file.id]);
+  assert.equal(rfq.order_count, 1);
+});

@@ -108,10 +108,9 @@ async function presentWorkspace(supabase, workspace) {
   await Promise.all(
     visible.jobs.flatMap((job) =>
       (job.result_json?.client_change_requests || []).flatMap((request) => {
-        const proposals =
-          request.kind === "item"
-            ? [request.proposed]
-            : [...(request.additions || []), ...(request.updates || []).map((entry) => entry.after)];
+        const proposals = request.proposed
+          ? [request.proposed]
+          : [...(request.additions || []), ...(request.updates || []).map((entry) => entry.after)];
         return proposals
           .filter((item) => item?.image_storage_bucket && item?.image_storage_path)
           .map(async (item) => {
@@ -123,10 +122,14 @@ async function presentWorkspace(supabase, workspace) {
       })
     )
   );
-  const imports = visible.jobs.filter((job) => !activeProjectJob(job) || job.client_import_state === "merged");
+  const imports = visible.jobs.filter(
+    (job) =>
+      job.result_json?.source_mode !== "client_furniture" &&
+      (!activeProjectJob(job) || job.client_import_state === "merged")
+  );
   const documents = await Promise.all(
     workspace.jobs
-      .filter((job) => job.intake_files)
+      .filter((job) => job.intake_files && job.result_json?.source_mode !== "client_furniture")
       .map(async (job) => {
         const file = Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
         const { data } = await supabase.storage.from(file.storage_bucket).createSignedUrl(file.storage_path, 3600);
@@ -150,6 +153,27 @@ export async function clientProjectCommand({ supabase, user, body }) {
   if (!body.projectId) throw editError("Select a project first.");
   const workspace = await loadClientProjectWorkspace({ supabase, user, projectId: body.projectId });
   if (body.operation === "read") return presentWorkspace(supabase, workspace);
+  if (body.operation === "prepare_add") {
+    return {
+      project: { lifecycle_status: workspace.project.lifecycle_status },
+      requiresReview: workspace.requiresReview
+    };
+  }
+  const adding = body.operation === "add_item";
+  if (adding) {
+    if (workspace.project.user_id !== user.id) throw editError("Add furniture using the project owner's account.", 403);
+    const previous = workspace.jobs.find(
+      (job) => job.intake_file_id === body.referenceFileId && job.result_json?.source_mode === "client_furniture"
+    );
+    if (previous) {
+      if (previous.client_import_state === "discarded") throw editError("This furniture request was declined.", 409);
+      return {
+        ok: true,
+        outcome: previous.client_import_state === "merged" ? "added" : "requested",
+        itemId: body.referenceFileId
+      };
+    }
+  }
   if (body.operation === "queue_file") {
     if (workspace.project.user_id !== user.id) throw editError("Upload using the project owner's account.", 403);
     const file = await ownedFile(supabase, user, workspace.project, body.fileId);
@@ -176,7 +200,7 @@ export async function clientProjectCommand({ supabase, user, body }) {
   if (
     reviewingRow
       ? !body.updatedAt || body.updatedAt !== job.updated_at
-      : !body.version || body.version !== workspace.version
+      : !adding && (!body.version || body.version !== workspace.version)
   )
     throw editError(
       "This project has changed. Reload the latest details, then review and save your changes again.",
@@ -201,23 +225,32 @@ export async function clientProjectCommand({ supabase, user, body }) {
         staff: isProjectEditorStaff(user),
         image
       });
-  const { error } = await supabase.rpc("commit_client_project_edit", {
+  const args = {
     p_project_id: workspace.project.id,
     p_owner_id: workspace.project.user_id,
     p_revision: workspace.project.client_edit_revision,
     p_expected_jobs: workspace.jobs.map(({ id, updated_at }) => ({ id, updated_at })),
-    p_project_patch: plan.projectPatch,
     p_patches: plan.patches,
     p_guard_draft: plan.guardDraft,
-    p_sync_specs: plan.syncSpecs,
     p_actor_id: user.id,
     p_operation: body.operation
-  });
+  };
+  const { error } = plan.furnitureJob
+    ? await supabase.rpc("commit_client_furniture_line", { ...args, p_furniture_job: plan.furnitureJob })
+    : await supabase.rpc("commit_client_project_edit", {
+        ...args,
+        p_project_patch: plan.projectPatch,
+        p_sync_specs: plan.syncSpecs
+      });
   if (error) {
+    if (adding && /EDIT_CONFLICT|EDIT_REVIEW_REQUIRED/.test(error.message))
+      throw editError("The project was updated. Submit again with the same photo and details.", 409);
     if (/EDIT_CONFLICT|EDIT_REVIEW_REQUIRED/.test(error.message))
       throw editError("This project changed while saving. Reload the latest details before continuing.", 409);
+    if (error.code === "23505" && adding)
+      throw editError("This photo has already been submitted. Refresh the project.", 409);
     if (error.code === "23505") throw editError("You already have a project with this name. Choose another name.", 409);
     throw error;
   }
-  return { ok: true, outcome: plan.outcome };
+  return { ok: true, outcome: plan.outcome, ...(adding && { itemId: body.referenceFileId }) };
 }

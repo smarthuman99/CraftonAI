@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { ImagePlus } from "lucide-react";
 import { itemFields, protectedItem } from "../../shared/clientProjectEditing.mjs";
 import { customerServiceError } from "../customerServiceCopy.js";
 import "./clientProjectEditor.css";
@@ -15,14 +16,18 @@ const fields = [
   ["notes", "备注", "Notes"]
 ];
 
-function ItemFields({ lang, value, onChange, disabled = false }) {
+function ItemFields({ lang, value, onChange, disabled = false, adding = false }) {
   return (
     <div className="client-edit-fields">
-      {fields.map(([key, cn, en]) => (
+      {(adding ? fields.slice(0, 4) : fields).map(([key, cn, en]) => (
         <label key={key}>
           <span>
             {copy(lang, cn, en)}
-            {["name", "quantity"].includes(key) ? " *" : ""}
+            {adding
+              ? key === "material" && <small>{copy(lang, "选填", "Optional")}</small>
+              : ["name", "quantity"].includes(key)
+                ? " *"
+                : ""}
           </span>
           {key === "notes" ? (
             <textarea
@@ -35,13 +40,21 @@ function ItemFields({ lang, value, onChange, disabled = false }) {
             <input
               value={value[key] ?? ""}
               disabled={disabled}
-              required={["name", "quantity"].includes(key)}
+              required={["name", "quantity"].includes(key) || (adding && key === "dimensions")}
               type={key === "quantity" ? "number" : "text"}
               min={key === "quantity" ? 1 : undefined}
               step={key === "quantity" ? 1 : undefined}
               max={key === "quantity" ? 1000000 : undefined}
-              maxLength={key === "name" ? 200 : 2000}
-              placeholder={key === "dimensions" ? "W 625 × D 600 × H 755 mm" : undefined}
+              maxLength={key === "name" ? 200 : key === "dimensions" ? 500 : 2000}
+              placeholder={
+                key === "dimensions"
+                  ? copy(lang, "宽 600 × 深 580 × 高 800 mm", "W 600 × D 580 × H 800 mm")
+                  : adding && key === "name"
+                    ? copy(lang, "例如：餐椅", "e.g. Dining chair")
+                    : adding && key === "material"
+                      ? copy(lang, "例如：橡木、亚麻布", "e.g. Oak and linen")
+                      : undefined
+              }
               onChange={(e) => onChange({ ...value, [key]: e.target.value })}
             />
           )}
@@ -68,7 +81,7 @@ export function ChangeRequestList({ lang, jobs = [] }) {
             <article key={request.id}>
               <div className="client-edit-inline">
                 <strong>
-                  {request.kind === "item"
+                  {request.proposed
                     ? itemFields(request.proposed).name
                     : request.fileName || copy(lang, "追加 FF&E 文件", "Additional FF&E file")}
                 </strong>
@@ -98,6 +111,18 @@ export function ChangeRequestList({ lang, jobs = [] }) {
                       </div>
                     ))}
                 </dl>
+              )}
+              {request.kind === "addition" && (
+                <p>
+                  {[
+                    copy(lang, "添加家具", "Add furniture"),
+                    request.proposed.quantity + copy(lang, " 件", " pcs"),
+                    request.proposed.dimensions_text,
+                    request.proposed.material_en
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
               )}
               {request.proposed?.reference_file_id && (
                 <p>{copy(lang, "附有新的参考照片", "New reference photo attached")}</p>
@@ -308,6 +333,7 @@ function ImportPreview({ lang, job, version, requiresReview, busy, onConfirm, on
 }
 
 export default function ClientProjectEditor({ lang, project, target, onCommand, onUpload, onClose, onSaved }) {
+  const adding = target.mode === "add";
   const [workspace, setWorkspace] = useState(null),
     [error, setError] = useState(""),
     [notice, setNotice] = useState("");
@@ -334,14 +360,17 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
   const load = useCallback(
     async (reset = false) => {
       try {
-        const data = await commandRef.current({ operation: "read", projectId: project.projectId });
+        const data = await commandRef.current({
+          operation: adding ? "prepare_add" : "read",
+          projectId: project.projectId
+        });
         setWorkspace(data);
         if (reset) {
           setSelectedImport("");
           setName(data.project.name);
           setNotes(data.project.client_details?.notes || "");
-          const item = data.jobs.find((job) => job.id === target.jobId)?.result_json?.items?.[target.itemIndex];
-          setDraft(item ? itemFields(item) : null);
+          const item = data.jobs?.find((job) => job.id === target.jobId)?.result_json?.items?.[target.itemIndex];
+          setDraft(adding ? { name: "", quantity: "1", dimensions: "", material: "" } : item ? itemFields(item) : null);
           setDirty(false);
         }
         setError("");
@@ -351,7 +380,7 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
         setLoading(false);
       }
     },
-    [lang, project.projectId, target.jobId, target.itemIndex]
+    [adding, lang, project.projectId, target.jobId, target.itemIndex]
   );
 
   useEffect(() => {
@@ -429,15 +458,24 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
         projectId: project.projectId,
         version: body.version || workspace.version
       });
-      const message =
-        result.outcome === "requested"
+      const message = adding
+        ? result.outcome === "requested"
+          ? t(
+              "家具已提交审核，可在「变更申请」中查看。",
+              "Furniture submitted for review. See Change requests for updates."
+            )
+          : t(
+              "家具已添加。三视图准备好后会显示在这里。",
+              "Furniture added. The three-view drawing will appear here when ready."
+            )
+        : result.outcome === "requested"
           ? t(
               "变更申请已提交。现行规格保持有效，Crafton 会审核价格及交付影响。",
               "Change request submitted. The current specification remains in effect while Crafton reviews pricing and delivery."
             )
           : t("项目资料已保存。", "Project details saved.");
       setDirty(false);
-      onSaved(message);
+      onSaved(message, result);
       if (close) onClose();
       else {
         setNotice(message);
@@ -468,7 +506,7 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
       }
       await run(
         {
-          operation: "edit_item",
+          operation: adding ? "add_item" : "edit_item",
           jobId: target.jobId,
           itemIndex: target.itemIndex,
           fields: draft,
@@ -510,12 +548,13 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
       setBusy(false);
     }
   };
-  const rawItem = workspace?.jobs.find((job) => job.id === target.jobId)?.result_json?.items?.[target.itemIndex];
+  const rawItem = workspace?.jobs?.find((job) => job.id === target.jobId)?.result_json?.items?.[target.itemIndex];
   const requiresReview = workspace?.requiresReview || protectedItem(rawItem);
   const readOnly = workspace?.project.lifecycle_status && workspace.project.lifecycle_status !== "active";
   const importJob = workspace?.imports?.find((job) => job.id === selectedImport);
-  const title =
-    target.mode === "project"
+  const title = adding
+    ? t("添加家具", "Add furniture")
+    : target.mode === "project"
       ? t("编辑项目", "Edit project")
       : target.mode === "item"
         ? t("编辑家具", "Edit item")
@@ -523,7 +562,9 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
           ? t("变更申请", "Change requests")
           : t("添加 FF&E 文件", "Add FF&E files");
   return createPortal(
-    <div className={`client-edit-overlay ${target.mode === "project" ? "is-modal" : ""}`}>
+    <div
+      className={`client-edit-overlay ${target.mode === "project" || adding ? "is-modal" : ""} ${adding ? "client-add-furniture" : ""}`}
+    >
       <section
         ref={dialogRef}
         tabIndex={-1}
@@ -562,11 +603,13 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
           {error && (
             <div className="client-edit-error" role="alert">
               <p>{error}</p>
-              <button type="button" disabled={busy} onClick={() => load(true)}>
-                {dirty
-                  ? t("放弃修改并重新读取", "Discard edits and reload")
-                  : t("重新读取最新资料", "Reload latest details")}
-              </button>
+              {(!adding || !workspace) && (
+                <button type="button" disabled={busy} onClick={() => load(true)}>
+                  {dirty
+                    ? t("放弃修改并重新读取", "Discard edits and reload")
+                    : t("重新读取最新资料", "Reload latest details")}
+                </button>
+              )}
             </div>
           )}
           {notice && (
@@ -636,6 +679,81 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
                       </button>
                       <button className="client-edit-primary" disabled={busy || readOnly}>
                         {busy ? t("保存中…", "Saving…") : t("保存修改", "Save changes")}
+                      </button>
+                    </footer>
+                  </form>
+                )}
+                {adding && draft && (
+                  <form onSubmit={saveItem}>
+                    <label className="client-furniture-photo">
+                      {referencePreview ? (
+                        <img src={referencePreview} alt={t("家具照片预览", "Furniture photo preview")} />
+                      ) : (
+                        <span className="client-furniture-photo-icon">
+                          <ImagePlus size={24} aria-hidden="true" />
+                        </span>
+                      )}
+                      <span>
+                        {reference ? t("更换照片", "Change photo") : t("上传家具照片", "Upload furniture photo")}
+                        <small>{t("JPG、PNG 或 WebP，最大 12 MB", "JPG, PNG or WebP · Up to 12 MB")}</small>
+                      </span>
+                      <input
+                        type="file"
+                        required
+                        accept="image/jpeg,image/png,image/webp"
+                        disabled={busy || readOnly}
+                        aria-label={t("家具照片", "Furniture photo")}
+                        onChange={(event) => {
+                          const file = event.target.files?.[0];
+                          if (!file) return;
+                          if (!/\.(jpe?g|png|webp)$/i.test(file.name) || !file.size || file.size > 12 * 1024 * 1024) {
+                            event.target.value = "";
+                            setReference(null);
+                            setReferencePreview("");
+                            setReferenceId("");
+                            setError(
+                              t(
+                                "请选择不超过 12 MB 的 JPG、PNG 或 WebP 图片。",
+                                "Choose a JPG, PNG or WebP image up to 12 MB."
+                              )
+                            );
+                            return;
+                          }
+                          setError("");
+                          setReference(file);
+                          setReferenceId("");
+                          setDirty(true);
+                        }}
+                      />
+                    </label>
+                    <ItemFields
+                      lang={lang}
+                      value={draft}
+                      adding
+                      disabled={busy || readOnly}
+                      onChange={(value) => {
+                        setDraft(value);
+                        setDirty(true);
+                      }}
+                    />
+                    <p className="client-furniture-hint">
+                      {requiresReview
+                        ? t(
+                            "Crafton 审核后，新家具会加入明细并生成三视图。",
+                            "After review, your item will appear in the list and its drawing will be prepared."
+                          )
+                        : t(
+                            "添加后，三视图会自动生成并显示在家具明细中。",
+                            "Your three-view drawing will appear in the furniture list when ready."
+                          )}
+                    </p>
+                    <footer>
+                      <button className="client-edit-primary" disabled={busy || readOnly || workspace.isDemo}>
+                        {busy
+                          ? t("正在提交…", "Submitting…")
+                          : requiresReview
+                            ? t("提交审核", "Submit for review")
+                            : title}
                       </button>
                     </footer>
                   </form>

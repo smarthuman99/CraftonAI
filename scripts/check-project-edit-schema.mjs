@@ -25,6 +25,17 @@ do {
     probe("portal_job_summaries?select=job_id,items,updated_at&limit=0"),
     probe("rpc/portal_directory", { p_scope: "client", p_limit: 1 }, "Login required"),
     probe("rpc/queue_client_project_file", { p_project_id: zero, p_owner_id: zero, p_file_id: zero }),
+    probe("rpc/commit_client_furniture_line", {
+      p_project_id: zero,
+      p_owner_id: zero,
+      p_revision: 0,
+      p_expected_jobs: [],
+      p_patches: [],
+      p_guard_draft: true,
+      p_actor_id: zero,
+      p_operation: "schema_probe",
+      p_furniture_job: {}
+    }),
     probe("rpc/commit_client_project_edit", {
       p_project_id: zero,
       p_owner_id: zero,

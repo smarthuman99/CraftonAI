@@ -168,7 +168,9 @@ export default function ClientChangeReview({
               disabled={busy || !(notes[request.id] ?? request.response)?.trim()}
               onClick={() => respond(job.id, request.id, "resolved")}
             >
-              {t("标记已实施", "Mark implemented")}
+              {request.kind === "addition"
+                ? t("同意添加家具", "Approve furniture addition")
+                : t("标记已实施", "Mark implemented")}
             </button>
           </div>
         </section>
