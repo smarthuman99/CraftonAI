@@ -41,10 +41,12 @@ import {
   buildOrderQuestions,
   isClientFacingClarification,
   prepareQuestionRequest,
-  reviewOrderAnswer
+  reviewOrderAnswer,
+  reviewSpecialRequirement
 } from "./intakeReplyReview.mjs";
 import { intakeNextStep, intakeBomSpec, bomSpecColumns, bomSignature } from "./intakeNextStep.mjs";
 import IntakeReplyReview from "./components/IntakeReplyReview";
+import { factoryInstructions, pendingRequirements } from "../shared/intakeSpecialRequirements.mjs";
 import { customerItemRef, intakeFurnitureName, mentionsCustomerRef } from "./intakeItemIdentity.mjs";
 import { readCustomerDelivery, customerDeliveryLabel } from "../shared/intakeDelivery.mjs";
 import { screenClientQuestions } from "../shared/intakeQuestionCheck.mjs";
@@ -6059,12 +6061,15 @@ function App() {
       if (dbConnected && projectId) {
         const client = getSupabaseBrowserClient();
         const { data: authData } = await client.auth.getUser();
+        const productionRequirements = factoryInstructions(projectJobs);
         const { data: existingApproval, error: approvalLookupError } = await client
           .from("approvals")
-          .select("id")
+          .select("id,payload")
           .eq("project_id", projectId)
           .eq("stage_id", "S04")
           .eq("approval_type", "intake_technical_review")
+          .eq("status", "approved")
+          .order("reviewed_at", { ascending: false })
           .limit(1);
         if (approvalLookupError) throw approvalLookupError;
 
@@ -6083,10 +6088,25 @@ function App() {
               intake_job_ids: draft.jobIds || projectJobs.map((projectJob) => projectJob.id),
               bom_items: draft.items?.length || 0,
               approval_scope: "item_data_for_rfq",
+              production_requirements: productionRequirements,
               ai_concept_geometry_approved: false
             }
           });
           if (approvalError) throw approvalError;
+        } else if (
+          JSON.stringify(existingApproval[0].payload?.production_requirements || []) !==
+          JSON.stringify(productionRequirements)
+        ) {
+          const { error } = await client
+            .from("approvals")
+            .update({
+              payload: { ...existingApproval[0].payload, production_requirements: productionRequirements },
+              reviewed_at: updates.reviewed_at,
+              reviewer_id: authData?.user?.id || null,
+              reviewer_name: user?.name || "Cho"
+            })
+            .eq("id", existingApproval[0].id);
+          if (error) throw error;
         }
       }
       await persistIntakeJobsUpdate(projectJobs, updates);
@@ -8355,6 +8375,7 @@ function App() {
       };
     });
     const mainQuestionSource =
+      questionSources.find((s) => s.view.stage === "review" && pendingRequirements(s.job.result_json).length) ||
       questionSources.find((s) => s.view.stage === "review") ||
       questionSources.find((s) => s.view.stage === "ask") ||
       questionSources.find((s) => s.view.stage === "waiting" || s.view.stage === "processing") ||
@@ -8365,22 +8386,24 @@ function App() {
       const source = questionSources.find((s) => s.job.id === job.id);
       if (!source) throw new Error("stale");
       const makeUpdate = (raw, peers = projectJobs) =>
-        action.type === "send"
-          ? prepareQuestionRequest(
-              raw,
-              source.candidates,
-              action.rows,
-              buildClarificationRequest({ questions: action.rows.map((r) => r.question) }),
-              { sourceChecked: action.sourceChecked, projectJobs: peers }
-            )
-          : reviewOrderAnswer(
-              raw,
-              action.row,
-              action.type,
-              user?.id || user?.name || "Cho",
-              new Date().toISOString(),
-              source.candidates
-            );
+        action.type === "decide_requirement" || action.type === "flag_requirement"
+          ? reviewSpecialRequirement(raw, action, user?.id || user?.name || "Cho", new Date().toISOString())
+          : action.type === "send"
+            ? prepareQuestionRequest(
+                raw,
+                source.candidates,
+                action.rows,
+                buildClarificationRequest({ questions: action.rows.map((r) => r.question) }),
+                { sourceChecked: action.sourceChecked, projectJobs: peers }
+              )
+            : reviewOrderAnswer(
+                raw,
+                action.row,
+                action.type,
+                user?.id || user?.name || "Cho",
+                new Date().toISOString(),
+                source.candidates
+              );
       if (!dbConnected) {
         const patch = makeUpdate(job);
         setIntakeReviewJobs((prev) =>
@@ -8478,17 +8501,25 @@ function App() {
               ? 2
               : 1;
     const reviewCount = mainQuestionSource?.view.entries.filter((q) => q.state === "answered").length || 0;
+    const specialCount = pendingRequirements(mainQuestionSource?.job.result_json).length;
     const heldCount = heldReviewJobs.reduce(
       (n, job) => n + job.result_json.spreadsheet_row_review.held.filter((row) => !row.decision).length,
       0
     );
     const steps = {
       review: [
-        label("复核客户回复", "Review client answers"),
-        label(
-          `有 ${reviewCount} 条回复待复核。逐条对照原件后，确认答案或继续追问。`,
-          `Review the ${reviewCount} pending client ${reviewCount === 1 ? "answer" : "answers"} against the source, then confirm or follow up.`
-        ),
+        specialCount
+          ? label("处理特殊要求", "Review special requirements")
+          : label("复核客户回复", "Review client answers"),
+        specialCount
+          ? label(
+              `有 ${specialCount} 条特殊要求待确认。请决定哪些要交给工厂执行。`,
+              `Review ${specialCount} pending special requirement(s) and decide which instructions the factory needs.`
+            )
+          : label(
+              `有 ${reviewCount} 条回复待复核。逐条对照原件后，确认答案或继续追问。`,
+              `Review the ${reviewCount} pending client ${reviewCount === 1 ? "answer" : "answers"} against the source, then confirm or follow up.`
+            ),
         openReplyReview
       ],
       ask: [

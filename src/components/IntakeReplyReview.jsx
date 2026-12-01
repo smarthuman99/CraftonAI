@@ -1,6 +1,7 @@
 import React, { useRef, useState } from "react";
 import { ArrowRight, ChevronDown } from "lucide-react";
 import IntakeReportDialog from "./IntakeReportDialog";
+import IntakeSpecialRequirements from "./IntakeSpecialRequirements";
 import IntakeSourceFilename from "./IntakeSourceFilename";
 import { intakeReviewText } from "../adminI18n";
 import { questionKey } from "../intakeReplyReview.mjs";
@@ -106,12 +107,15 @@ export default function IntakeReplyReview({
       setNotice(
         action.type === "send"
           ? t("问题已发送至客户中心。", "Questions sent to the client portal.")
-          : action.type === "confirmed"
-            ? t("已确认这条回复。", "Answer confirmed.")
-            : t("已放回待提问清单。", "Question queued for follow-up.")
+          : action.type === "flag_requirement" || action.type === "decide_requirement"
+            ? t("已更新特殊要求。", "Special requirement updated.")
+            : action.type === "confirmed"
+              ? t("已确认这条回复。", "Answer confirmed.")
+              : t("已放回待提问清单。", "Question queued for follow-up.")
       );
       if (action.type === "follow_up") setChecked((previous) => [...new Set([...previous, action.row.key])]);
       if (action.type === "send") setChecked([]);
+      if (action.type === "flag_requirement" || action.type === "decide_requirement") return;
       setSourceCheckKey("");
       setFollowUpNotes({});
       setCustom("");
@@ -269,8 +273,24 @@ export default function IntakeReplyReview({
       <section className="evidence-next">
         <p className="evidence-next-caption">{t("下一步", "Next step")}</p>
         <h3>{isDraft ? stageCopy.ask[cn ? 0 : 1] : heading}</h3>
-        <p>{next}</p>
+        <p>
+          {stage === "review" && job.result_json?.special_requirements?.some((r) => r.status === "pending")
+            ? t(
+                "核对客户原话，决定哪些要求要写入工厂生产单。仍有疑问时，可在原回复上追问。",
+                "Check the client's words and decide what belongs on the factory order. Follow up on the original answer if needed."
+              )
+            : next}
+        </p>
       </section>
+      <IntakeSpecialRequirements
+        records={job.result_json?.special_requirements}
+        items={items}
+        busy={busy}
+        onSave={save}
+        lang={lang}
+        t={t}
+        approved={view.approved}
+      />
       {isDraft && (
         <div className="order-question-compose">
           {previousUnanswered.length > 0 && (
@@ -342,7 +362,7 @@ export default function IntakeReplyReview({
           </button>
         </div>
       )}
-      {stage === "review" && (
+      {stage === "review" && pending.length > 0 && (
         <div className="order-question-review">
           <h4>
             {t("待复核", "Answers to review")} · {pending.length}
@@ -360,6 +380,14 @@ export default function IntakeReplyReview({
                 </p>
                 {previousReply(r.previousAnswer)}
                 <div className="evidence-actions">
+                  <button
+                    type="button"
+                    className="evidence-secondary"
+                    disabled={busy}
+                    onClick={() => save({ type: "flag_requirement", row: r })}
+                  >
+                    {t("标记特殊要求", "Flag special requirement")}
+                  </button>
                   <button
                     className="evidence-primary"
                     disabled={busy}

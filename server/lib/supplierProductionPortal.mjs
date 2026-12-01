@@ -639,7 +639,7 @@ export async function loadSupplierProductionWorkspace({ supabase, user }) {
     };
   }
 
-  const [projects, tasks, rfqs, drawingFiles] = await Promise.all([
+  const [projects, tasks, rfqs, drawingFiles, intakeApprovals] = await Promise.all([
     many(supabase.from("projects").select("*").in("id", projectIds), "projects"),
     many(
       supabase
@@ -662,6 +662,17 @@ export async function loadSupplierProductionWorkspace({ supabase, user }) {
         .eq("file_group", SHOP_DRAWING_GROUP)
         .order("created_at", { ascending: false }),
       "supplier shop drawings"
+    ),
+    many(
+      supabase
+        .from("approvals")
+        .select("project_id,requirements:payload->production_requirements")
+        .in("project_id", projectIds)
+        .eq("stage_id", "S04")
+        .eq("approval_type", "intake_technical_review")
+        .eq("status", "approved")
+        .order("reviewed_at", { ascending: false }),
+      "approved production requirements"
     )
   ]);
   const analysis = buildProjectProductionAnalysis(productionFrameworkTasks(tasks));
@@ -672,6 +683,7 @@ export async function loadSupplierProductionWorkspace({ supabase, user }) {
     const projectAnalysis = buildProjectProductionAnalysis(projectTasks);
     const latestRfq = rfqs.find((rfq) => rfq.project_id === project.id);
     const projectDrawings = linkedDrawingFiles.filter((file) => file.project_id === project.id);
+    const requirements = intakeApprovals.find((approval) => approval.project_id === project.id)?.requirements;
     return {
       id: project.id,
       name: project.name || project.project_name || project.order_id || `Order ${project.id.slice(0, 8)}`,
@@ -679,6 +691,9 @@ export async function loadSupplierProductionWorkspace({ supabase, user }) {
       currentStage: project.current_stage || 9,
       targetDeliveryDate: project.desired_delivery_date || project.delivery_date || null,
       specification: safeRfq(latestRfq),
+      productionRequirements: (Array.isArray(requirements) ? requirements : [])
+        .filter((r) => typeof r?.instruction === "string" && r.instruction.trim())
+        .map((r) => ({ target: clean(r.target), instruction: r.instruction })),
       shopDrawings: shopDrawingRegister(projectDrawings),
       tasks: projectTasks,
       summary: projectAnalysis.summary

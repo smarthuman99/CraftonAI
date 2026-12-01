@@ -196,6 +196,16 @@ export function buildDeterministicRfq(sourceInput = {}) {
 
 function normalizeContext(context) {
   const project = context.project || {};
+  const intake = context.intake || {};
+  // Supplier-facing copy uses the reviewed specs. A requirement's private answer
+  // and staff handling notes must not be turned into instructions by the RFQ model.
+  const supplierIntake = intake.special_requirements?.length
+    ? Object.fromEntries(
+        Object.entries(intake).filter(
+          ([key]) => !key.startsWith("clarification_") && key !== "client_answers" && key !== "special_requirements"
+        )
+      )
+    : intake;
   const files = Array.isArray(context.files) ? context.files.slice(0, 40).map(normalizeFile).filter((file) => file.name) : [];
   const specifications = Array.isArray(context.specifications) ? context.specifications.slice(0, 50) : [];
   const items = (Array.isArray(context.items) ? context.items : []).slice(0, 50).map((item, index) =>
@@ -221,7 +231,7 @@ function normalizeContext(context) {
     sourceQuestions: (context.intake?.open_questions || context.intake?.questions || [])
       .filter((question) => typeof question === "string").map((question) => clean(question, 800)),
     specifications: specifications.map((row) => sanitizeObject(row, 30, 500)),
-    intake: sanitizeObject(context.intake || {}, 40, 800)
+    intake: sanitizeObject(supplierIntake, 40, 800)
   };
 }
 

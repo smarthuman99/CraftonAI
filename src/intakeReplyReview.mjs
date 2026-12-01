@@ -1,5 +1,6 @@
 import { questionOwner, screenClientQuestions } from "../shared/intakeQuestionCheck.mjs";
 import { queueConceptRevision } from "../shared/clientProjectEditing.mjs";
+import { captureRequirements, decideRequirement, pendingRequirements } from "../shared/intakeSpecialRequirements.mjs";
 const list = (value) => (Array.isArray(value) ? value : []);
 const textOf = (entry) => (typeof entry === "string" ? entry : entry?.question || entry?.text || entry?.message || "");
 const normalized = (s) =>
@@ -146,7 +147,7 @@ export function buildOrderQuestions(job, candidates = [], projectJobs = []) {
       ? "processing"
       : waiting
         ? "waiting"
-        : entries.some((r) => r.state === "answered")
+        : entries.some((r) => r.state === "answered") || pendingRequirements(result).length > 0
           ? "review"
           : entries.some((r) => r.state === "draft" && !r.suggested)
             ? "ask"
@@ -166,6 +167,33 @@ export function buildOrderQuestions(job, candidates = [], projectJobs = []) {
     workflow,
     translations: [...list(record.text_translations), ...list(workflow.text_translations)],
     changes: list(workflow.change_summary ?? record.change_summary)
+  };
+}
+
+export function reviewSpecialRequirement(job, action, reviewer, at) {
+  if (["approved", "rfq_ready"].includes(job.review_status)) throw new Error("stale");
+  const result = job.result_json || {};
+  if (action.type === "flag_requirement") {
+    const view = buildOrderQuestions(job);
+    const source = view.entries.find(
+      (r) => r.state === "answered" && r.key === action.row?.key && r.answer === action.row.answer
+    );
+    if (!source) throw new Error("stale");
+    const id = source.id || source.key;
+    return {
+      result_json: {
+        ...result,
+        special_requirements: captureRequirements(
+          result,
+          view.roundId,
+          [{ ...source, id }],
+          [{ question_id: id, quote: source.answer }]
+        )
+      }
+    };
+  }
+  return {
+    result_json: decideRequirement(result, action.id, action.decision, action.note, action.target, reviewer, at)
   };
 }
 

@@ -336,6 +336,18 @@ export default function SupplierProductionPortal({ lang = "Cn", user, supabaseCl
               </div>
             </header>
 
+            {project.productionRequirements?.length > 0 && (
+              <section aria-label={t("Production requirements", "生产要求")}>
+                <h3>{t("Production requirements", "生产要求")}</h3>
+                <ul>
+                  {project.productionRequirements.map((r, i) => (
+                    <li key={i}>
+                      <strong>{r.target || t("Whole order", "整张订单")}</strong> · {r.instruction}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
             {project.specification?.items?.length > 0 && (
               <details className="supplier-order-specs">
                 <summary>{t("View approved order items and specifications", "查看已批准的订单产品及规格")}</summary>
