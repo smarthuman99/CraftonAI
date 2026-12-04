@@ -1,12 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyCustomerDelivery, readCustomerDelivery } from "../../shared/intakeDelivery.mjs";
+import {
+  applyCustomerDelivery,
+  readCustomerDelivery,
+  intakeDestination,
+  projectDisplayDestination
+} from "../../shared/intakeDelivery.mjs";
 import { screenClientQuestions } from "../../shared/intakeQuestionCheck.mjs";
 import { prepareInitialClientCompletion } from "./intakeClientCompletion.mjs";
 import { buildOrderQuestions, prepareQuestionRequest } from "../../src/intakeReplyReview.mjs";
 
 const place = { city: "Taipei", country: "Taiwan" };
 const input = { ...place, kind: "arrival", start: "2027-03-12" };
+test("the intake workspace uses the recorded address when a destination is missing, including on multi-file orders", () => {
+  const result = { project: { destination: "To confirm", delivery_address: "London Waterloo station" } };
+  const job = { destination: "待確認", result_json: result };
+  assert.equal(intakeDestination(job), "London Waterloo station");
+  assert.equal(intakeDestination({ ...job, destination: "London, UK" }), "London, UK");
+  assert.equal(intakeDestination(job, { ...result, customer_delivery: place }), "Taipei, Taiwan");
+  assert.equal(intakeDestination({}, { project: { delivery_address: "N/A" } }, " To confirm "), "");
+  const added = { sourceMode: "client_furniture", destination: "" };
+  const main = { destination: intakeDestination(job) };
+  assert.equal(projectDisplayDestination([added, main], added), main.destination);
+  assert.equal(projectDisplayDestination([added]), "");
+});
 test("a verified FF&E gap stays in the admin queue until explicitly sent", () => {
   const question = "Please confirm the overall height of B-01.";
   const parsed = applyCustomerDelivery(

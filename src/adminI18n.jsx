@@ -88,6 +88,9 @@ const ADMIN_ZH = {
     "请核对以上尺寸、数量和规格。供应商确定并通过技术审批后，其 CAD 图纸才可用于生产。",
   "Client answers were saved. Unresolved source evidence still requires internal review.":
     "客户回复已保存，原始资料仍需内部核对。",
+  "Re-analysis complete. Source documents require internal review.": "客户回复已分析，原件资料待内部核对。",
+  "Client answers were saved, but re-analysis failed. Manual review is required.":
+    "客户回复已保存，重新分析失败，请人工核对。",
   "Client answers were incorporated and the updated intake draft is ready for Cho approval.":
     "已根据客户回复更新订单草稿，待 Cho 审批。",
   "Crafton updated the intake draft. It is ready for Cho approval.": "订单草稿已更新，待 Cho 审批。",

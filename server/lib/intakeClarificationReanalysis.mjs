@@ -160,37 +160,7 @@ export async function reanalyzeIntakeClarifications({
           error: modelError || "Re-analysis did not return a result."
         });
 
-  const specialReviewNeeded = ({ result, workflow }) =>
-    pendingRequirements(result).length > 0 && !workflow.continue_client_clarification && workflow.status !== "failed";
-  const updatesFor = (applied) => ({
-    status: "needs_review",
-    step:
-      applied.workflow.status === "ready_for_approval"
-        ? "ai_reanalysis_ready_for_approval"
-        : applied.workflow.status === "clarification_required"
-          ? applied.workflow.continue_client_clarification
-            ? "client_clarification_continues"
-            : "ai_reanalysis_clarification_required"
-          : "ai_reanalysis_failed",
-    review_status: applied.workflow.continue_client_clarification ? "revision_requested" : "pending",
-    review_notes:
-      applied.workflow.status === "ready_for_approval"
-        ? "Re-analysis complete. Updated intake draft is ready for Cho approval."
-        : applied.workflow.status === "clarification_required"
-          ? applied.workflow.continue_client_clarification
-            ? applied.result.clarification_request?.questions?.[0] ||
-              "Please continue with the remaining clarification questions."
-            : `Re-analysis complete. ${applied.questions.length} clarification${applied.questions.length === 1 ? "" : "s"} remain for Cho to review.`
-          : "Client answers were saved, but re-analysis requires manual Cho review.",
-    ...(specialReviewNeeded(applied) && {
-      step: "ai_reanalysis_manual_review_required",
-      review_notes: "Client answers were analyzed. Special requirements need a staff decision."
-    }),
-    client_answers: applied.workflow.continue_client_clarification ? {} : normalizedAnswers,
-    result_json: applied.result
-  });
-
-  let applied, savedJob;
+  let applied, savedJob, outcome;
   for (let attempt = 0; attempt < 5; attempt++) {
     const base = objectValue(current?.result_json);
     if (
@@ -206,7 +176,20 @@ export async function reanalyzeIntakeClarifications({
       JSON.stringify(buildModelVisibleDraft(base)) !== JSON.stringify(buildModelVisibleDraft(inProgressResult));
     if (changedSpec) modelError = "The specification changed while reviewing these answers.";
     applied = analyze(base, changedSpec ? null : modelResult);
-    savedJob = await updateJob(supabase, cleanJobId, updatesFor(applied), current.updated_at);
+    outcome = clarificationOutcome(applied);
+    savedJob = await updateJob(
+      supabase,
+      cleanJobId,
+      {
+        status: "needs_review",
+        step: outcome.step,
+        review_status: applied.workflow.continue_client_clarification ? "revision_requested" : "pending",
+        review_notes: outcome.reviewNote || outcome.en,
+        client_answers: applied.workflow.continue_client_clarification ? {} : normalizedAnswers,
+        result_json: applied.result
+      },
+      current.updated_at
+    );
     if (savedJob) break;
     const latest = await supabase.from("intake_jobs").select("*").eq("id", cleanJobId).maybeSingle();
     if (latest.error) throw latest.error;
@@ -218,7 +201,7 @@ export async function reanalyzeIntakeClarifications({
     user,
     workflow: applied.workflow,
     questions: applied.questions,
-    specialReview: specialReviewNeeded(applied)
+    outcome
   });
 
   return {
@@ -752,33 +735,66 @@ async function updateJob(supabase, jobId, updates, expectedVersion) {
   return data || null;
 }
 
-async function writeWorkflowEvent(supabase, { job, user, workflow, questions, specialReview }) {
+function clarificationOutcome({ workflow, result, questions }) {
+  if (pendingRequirements(result).length && !workflow.continue_client_clarification && workflow.status !== "failed") {
+    return {
+      step: "ai_reanalysis_manual_review_required",
+      event: "intake_ai_reanalysis_manual_review_required",
+      en: "Client answers were analyzed. Special requirements need a staff decision.",
+      cn: "客户回复已分析，特殊要求待管理员确认。"
+    };
+  }
+  switch (workflow.status) {
+    case "ready_for_approval":
+      return {
+        step: "ai_reanalysis_ready_for_approval",
+        event: "intake_ai_reanalysis_ready_for_approval",
+        reviewNote: "Re-analysis complete. Updated intake draft is ready for Cho approval.",
+        en: "Crafton updated the intake draft from client answers; Cho approval is pending.",
+        cn: "已根据客户回复更新项目草稿，等待 Cho 审批。"
+      };
+    case "clarification_required":
+      return {
+        step: workflow.continue_client_clarification
+          ? "client_clarification_continues"
+          : "ai_reanalysis_clarification_required",
+        event: "intake_ai_reanalysis_clarification_required",
+        reviewNote: workflow.continue_client_clarification
+          ? result.clarification_request?.questions?.[0] ||
+            "Please continue with the remaining clarification questions."
+          : `Re-analysis complete. ${questions.length} clarification${questions.length === 1 ? "" : "s"} remain for Cho to review.`,
+        en: `Crafton re-analysed the client answers; ${questions.length} clarification item(s) remain.`,
+        cn: `已重新分析客户回复，仍有 ${questions.length} 项资料需要复核。`
+      };
+    case "manual_review_required":
+      return {
+        step: "ai_reanalysis_manual_review_required",
+        event: "intake_ai_reanalysis_manual_review_required",
+        en: "Re-analysis complete. Source documents require internal review.",
+        cn: "客户回复已分析，原件资料待内部核对。"
+      };
+    case "failed":
+      return {
+        step: "ai_reanalysis_failed",
+        event: "intake_ai_reanalysis_failed",
+        en: "Client answers were saved, but re-analysis failed. Manual review is required.",
+        cn: "客户回复已保存，重新分析失败，请人工核对。"
+      };
+    default:
+      throw new Error("Unknown clarification outcome: " + workflow.status);
+  }
+}
+
+async function writeWorkflowEvent(supabase, { job, user, workflow, questions, outcome }) {
   try {
     await supabase.from("workflow_events").insert({
       project_id: job.project_id || null,
       user_id: job.user_id || job.requested_by || user?.id || null,
-      stage_id: workflow.status === "ready_for_approval" ? "S04" : "S02",
-      event_type:
-        workflow.status === "ready_for_approval"
-          ? "intake_ai_reanalysis_ready_for_approval"
-          : workflow.status === "clarification_required"
-            ? "intake_ai_reanalysis_clarification_required"
-            : "intake_ai_reanalysis_failed",
+      stage_id: outcome.step === "ai_reanalysis_ready_for_approval" ? "S04" : "S02",
+      event_type: outcome.event,
       actor: "intake-ai-reanalysis",
-      message_cn:
-        workflow.status === "ready_for_approval"
-          ? "已根据客户回复更新项目草稿，等待 Cho 审批。"
-          : `已重新分析客户回复，仍有 ${questions.length} 项资料需要复核。`,
-      message_en:
-        workflow.status === "ready_for_approval"
-          ? "Crafton updated the intake draft from client answers; Cho approval is pending."
-          : `Crafton re-analysed the client answers; ${questions.length} clarification item(s) remain.`,
-      ...(specialReview && {
-        stage_id: "S02",
-        event_type: "intake_ai_reanalysis_manual_review_required",
-        message_en: "Client answers were analyzed. Special requirements need a staff decision.",
-        message_cn: "客户回复已分析，特殊要求待管理员确认。"
-      }),
+      message_cn: outcome.cn,
+      message_en: outcome.en,
       payload: {
         intake_job_id: job.id,
         request_id: workflow.request_id,

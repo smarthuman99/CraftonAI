@@ -1,4 +1,40 @@
 const clean = (value) => String(value || "").trim();
+const pendingLocation =
+  /^(?:[-–—]+|to confirm|to be confirmed|tbd|tbc|unknown|pending|destination pending|n\/?a|not (?:specified|provided|stated)|待确认|待確認|未确认|未確認|待定|未知|未提供|未注明)$/i;
+
+export function knownDeliveryLocation(...values) {
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const location = value.trim();
+    if (location && !pendingLocation.test(location)) return location;
+  }
+  return "";
+}
+
+export function intakeDestination(job, result = job.result_json || {}, legacyLocation = "") {
+  const city = knownDeliveryLocation(result.customer_delivery?.city);
+  const country = knownDeliveryLocation(result.customer_delivery?.country);
+  return knownDeliveryLocation(
+    job.destination,
+    result.project?.destination,
+    result.destination,
+    city && country && [city, country].join(", "),
+    result.project?.delivery_address,
+    result.delivery_address,
+    legacyLocation
+  );
+}
+
+export function projectDisplayDestination(jobs, preferred) {
+  const primary = jobs.find((job) => job.sourceMode !== "client_furniture" && job.destination);
+  return (
+    (preferred?.sourceMode !== "client_furniture" && preferred?.destination) ||
+    primary?.destination ||
+    preferred?.destination ||
+    jobs.find((job) => job.destination)?.destination ||
+    ""
+  );
+}
 const validDate = (value) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const timestamp = Date.parse(value);

@@ -48,7 +48,13 @@ import { intakeNextStep, intakeBomSpec, bomSpecColumns, bomSignature } from "./i
 import IntakeReplyReview from "./components/IntakeReplyReview";
 import { factoryInstructions, pendingRequirements } from "../shared/intakeSpecialRequirements.mjs";
 import { customerItemRef, intakeFurnitureName, mentionsCustomerRef } from "./intakeItemIdentity.mjs";
-import { readCustomerDelivery, customerDeliveryLabel } from "../shared/intakeDelivery.mjs";
+import {
+  readCustomerDelivery,
+  customerDeliveryLabel,
+  intakeDestination,
+  knownDeliveryLocation,
+  projectDisplayDestination
+} from "../shared/intakeDelivery.mjs";
 import { screenClientQuestions } from "../shared/intakeQuestionCheck.mjs";
 const IntakeEvidenceReview = deferredWorkspace(() => import("./components/IntakeEvidenceReview"));
 const ClientFfeIntake = deferredWorkspace(() => import("./components/ClientFfeIntake"));
@@ -549,17 +555,23 @@ const normalizeReviewJob = (job = {}) => {
     formatDimensionPayload(firstItem.dimensions || {});
   const ownerUserId = getIntakeJobOwnerId(job);
   const ownerClientName = getOwnerProfileClientName(job);
+  const projectName = linkedProject.name || job.project_name || project.name || job.projectName || "To confirm";
+  // Tracking codes on older unlinked orders use the original name and destination.
+  const identityDestination = job.destination || project.destination || linkedProject.client_contact || "";
+  const projectKey =
+    job.project_id || [projectName, identityDestination].map(normalizeGroupingText).filter(Boolean).join("|");
 
   return {
     id: job.id || "LOCAL-INTAKE-DEMO",
     ownerUserId,
     projectId: job.project_id || null,
+    projectKey,
     sourceMode: result.source_mode || result.sourceMode || "",
     isProjectAddition: Boolean(job.client_import_state),
-    projectName: linkedProject.name || job.project_name || project.name || job.projectName || "To confirm",
+    projectName,
     clientName: ownerClientName || project.client_name || linkedProject.client_name || "Portal Intake Client",
-    destination: job.destination || project.destination || linkedProject.client_contact || "",
-    deliveryAddress: project.delivery_address || result.delivery_address || "",
+    destination: intakeDestination(job, result, linkedProject.client_contact),
+    deliveryAddress: knownDeliveryLocation(project.delivery_address, result.delivery_address),
     desiredDeliveryDate: project.desired_delivery_date || result.desired_delivery_date || "",
     deliveryWindow: project.delivery_window || result.delivery_window || "",
     customerDelivery: readCustomerDelivery(result.customer_delivery || {}),
@@ -661,15 +673,11 @@ const buildProjectGroupsFromJobs = (jobs = []) => {
     .filter(activeProjectJob)
     .map((job) => normalizeReviewJob(job))
     .forEach((job) => {
-      const projectKey =
-        job.projectId ||
-        [normalizeGroupingText(job.projectName), normalizeGroupingText(job.destination)].filter(Boolean).join("|") ||
-        job.id;
+      const projectKey = job.projectKey || job.id;
       const existing = groups.get(projectKey);
 
       if (existing) {
         existing.jobs.push(job);
-        if (!existing.destination && job.destination) existing.destination = job.destination;
         if ((!existing.projectName || existing.projectName === "To confirm") && job.projectName) {
           existing.projectName = job.projectName;
         }
@@ -680,13 +688,13 @@ const buildProjectGroupsFromJobs = (jobs = []) => {
         key: projectKey,
         projectId: job.projectId,
         projectName: job.projectName || "To confirm",
-        destination: job.destination || "",
         jobs: [job]
       });
     });
 
   return Array.from(groups.values()).map((group) => ({
     ...group,
+    destination: projectDisplayDestination(group.jobs),
     pendingImports: jobs.filter(
       (job) =>
         job.project_id === group.projectId &&
@@ -770,10 +778,8 @@ const mergeNormalizedProjectJobs = (jobs = [], preferredJobId = "", projectKey =
 
   return {
     ...base,
-    projectKey:
-      projectKey ||
-      base.projectId ||
-      [normalizeGroupingText(base.projectName), normalizeGroupingText(base.destination)].filter(Boolean).join("|"),
+    destination: projectDisplayDestination(normalizedJobs, base),
+    projectKey: projectKey || base.projectKey,
     projectId: normalizedJobs.find((job) => job.projectId)?.projectId || base.projectId || null,
     sourceMode: normalizedJobs.every((job) => job.sourceMode === "set_furniture") ? "set_furniture" : base.sourceMode,
     jobIds: normalizedJobs.map((job) => job.id),
@@ -7216,12 +7222,7 @@ function App() {
 
     jobs.forEach((job) => {
       const normalized = normalizeReviewJob(job);
-      const groupKey =
-        normalized.projectId ||
-        [normalizeGroupingText(normalized.projectName), normalizeGroupingText(normalized.destination)]
-          .filter(Boolean)
-          .join("|") ||
-        normalized.id;
+      const groupKey = normalized.projectKey || normalized.id;
       let group = groupIndex.get(groupKey);
       if (!group) {
         group = {
@@ -7999,6 +8000,12 @@ function App() {
         formatAdminDate(approval.reviewed_at || approval.created_at)
       ]);
 
+    const destination = knownDeliveryLocation(
+      draft?.destination,
+      draft?.deliveryAddress,
+      !draft && order.projectLocation
+    );
+    const currentDestination = destination || label("待确认", "Destination pending");
     const derivedMissingQuestions = isSetFurnitureIntake
       ? [
           bomItems.length ? null : "Furniture item, quantity, or material rows are missing.",
@@ -8015,9 +8022,7 @@ function App() {
         ].filter(Boolean)
       : [
           draft?.clientName || order.clientName ? null : "Customer name is missing.",
-          draft?.destination || draft?.deliveryAddress || order.projectLocation
-            ? null
-            : "Delivery destination is missing.",
+          destination ? null : "Delivery destination is missing.",
           bomItems.length ? null : "Furniture item, quantity, or material rows are missing.",
           draft?.desiredDeliveryDate ||
           draft?.deliveryWindow ||
@@ -8074,8 +8079,8 @@ function App() {
       },
       {
         label: "Delivery destination",
-        value: draft?.destination || order.projectLocation,
-        state: draft?.destination || order.projectLocation ? "done" : "pending"
+        value: destination,
+        state: destination ? "done" : "pending"
       },
       {
         label: "Target delivery date",
@@ -8313,7 +8318,6 @@ function App() {
     const currentProjectName =
       draft?.projectName || (!dbConnected ? order.orderId : "") || (lang === "Cn" ? "当前客户项目" : "Client project");
     const currentClientName = draft?.clientName || order.clientName || "Client pending";
-    const currentDestination = draft?.destination || order.projectLocation || "Destination pending";
     const displayItemField = (cn, en, fallback) => {
       const values = lang === "Cn" ? [cn, en] : [en, cn];
       return (
@@ -9395,7 +9399,7 @@ function App() {
                   </div>
                   <div>
                     <span>Destination</span>
-                    <strong>{draft?.destination || order.projectLocation || "Pending"}</strong>
+                    <strong>{currentDestination}</strong>
                   </div>
                   <div>
                     <span>{label("客户期望时间", "Customer’s preferred timing")}</span>

@@ -15,9 +15,9 @@ test("directory migration: isolated Postgres, owner isolation, cursor traversal,
  CREATE TABLE user_profiles(user_id uuid PRIMARY KEY,full_name text,company text);
  CREATE TABLE intake_files(id uuid PRIMARY KEY,user_id uuid,uploaded_by uuid,storage_bucket text,storage_path text,mime_type text);
  CREATE TABLE intake_jobs(id uuid PRIMARY KEY,project_id uuid REFERENCES projects(id),user_id uuid,requested_by uuid,intake_file_id uuid,
-  project_name text,destination text,quantity_text text,status text,review_status text,rfq_status text,client_import_state text,result_json jsonb,
+  project_name text,destination text,quantity_text text,status text,step text,review_notes text,review_status text,rfq_status text,client_import_state text,result_json jsonb,
   created_at timestamptz DEFAULT '2026-10-20',updated_at timestamptz DEFAULT now());
- CREATE TABLE workflow_events(id uuid,project_id uuid,stage_id text);
+ CREATE TABLE workflow_events(id uuid,project_id uuid,stage_id text,actor text,event_type text,message_cn text,message_en text,payload jsonb);
  GRANT USAGE ON SCHEMA public,auth TO authenticated,anon,service_role;`);
   const sql = await fs.readFile(
     new URL("../../supabase/migrations/20261020_portal_directory.sql", import.meta.url),
@@ -191,4 +191,76 @@ test("directory migration: isolated Postgres, owner isolation, cursor traversal,
     );
     assert.equal((await rpc()).total, 1);
   });
+  await t.test(
+    "replaying the destination and verdict migration repairs historical rows and keeps new projections current",
+    async () => {
+      await db.exec("RESET ROLE");
+      const migration = await fs.readFile(
+        new URL("../../supabase/migrations/20261202_intake_destination_and_review_status.sql", import.meta.url),
+        "utf8"
+      );
+      await db.query("INSERT INTO projects(id,user_id,name,client_contact) VALUES($1,$2,'Dorset House','To confirm')", [
+        uuid(60),
+        owner
+      ]);
+      await db.query(
+        `INSERT INTO intake_jobs(id,project_id,user_id,status,step,review_notes,destination,result_json) VALUES
+      ($1,$1,$3,'needs_review','ai_reanalysis_failed','Client answers were saved, but re-analysis requires manual Cho review.','待確認',
+        '{"project":{"destination":"To confirm","delivery_address":"London Waterloo station"},"clarification_workflow":{"status":"manual_review_required"}}'),
+      ($2,$1,$3,'needs_review','ai_reanalysis_failed','Manual note','TBD','{"clarification_workflow":{"status":"failed"}}')`,
+        [uuid(60), uuid(61), owner]
+      );
+      await db.query(
+        `INSERT INTO workflow_events(id,actor,event_type,payload) VALUES
+      ($1,'intake-ai-reanalysis','intake_ai_reanalysis_failed','{"status":"manual_review_required"}'),
+      ($2,'intake-ai-reanalysis','intake_ai_reanalysis_failed','{"status":"failed"}')`,
+        [uuid(60), uuid(61)]
+      );
+      await db.query(
+        `INSERT INTO intake_jobs(id,user_id,project_name,status,destination,result_json) VALUES
+      ($1,$2,'Unlinked','needs_review','To confirm','{"project":{"delivery_address":"Waterloo"},"items":[{"id":"chair"}]}')`,
+        [uuid(62), owner]
+      );
+      const identity = `unlinked|to confirm|${uuid(62)}|chair`;
+      const tracking = (
+        await db.query(
+          "SELECT 'TRK-' || portal_identity_token($1||'|tracking',7) || portal_identity_token('tracking|'||$1,5) AS code",
+          [identity]
+        )
+      ).rows[0].code;
+      await db.exec("SET test.staff='true'");
+      assert.equal((await rpc({ scope: "staff", search: tracking })).rows[0].destination, "To confirm");
+      await db.exec(migration);
+      await db.exec(migration);
+      const stored = (
+        await db.query(
+          `SELECT j.step,j.review_notes,e.event_type,s.destination
+      FROM intake_jobs j JOIN workflow_events e USING(id) JOIN portal_job_summaries s ON s.job_id=j.id
+      WHERE j.project_id=$1 ORDER BY j.id`,
+          [uuid(60)]
+        )
+      ).rows;
+      assert.equal(stored[0].step, "ai_reanalysis_manual_review_required");
+      assert.match(stored[0].review_notes, /Source documents require internal review/);
+      assert.equal(stored[0].event_type, "intake_ai_reanalysis_manual_review_required");
+      assert.equal(stored[0].destination, "London Waterloo station");
+      assert.equal(stored[1].step, "ai_reanalysis_failed");
+      assert.equal(stored[1].review_notes, "Manual note");
+      assert.equal(stored[1].event_type, "intake_ai_reanalysis_failed");
+      assert.equal(stored[1].destination, "");
+      await db.exec("SET ROLE authenticated; SET test.staff='true'");
+      assert.equal(
+        (await rpc({ scope: "staff", search: "Dorset House" })).rows[0].destination,
+        "London Waterloo station"
+      );
+      assert.equal((await rpc({ scope: "staff", search: tracking })).rows[0].destination, "Waterloo");
+      await db.exec("RESET ROLE");
+      await db.query("UPDATE intake_jobs SET destination='London, UK' WHERE id=$1", [uuid(60)]);
+      assert.equal(
+        (await db.query("SELECT destination FROM portal_job_summaries WHERE job_id=$1", [uuid(60)])).rows[0]
+          .destination,
+        "London, UK"
+      );
+    }
+  );
 });
