@@ -164,9 +164,9 @@ export async function clientProjectCommand({ supabase, user, body }) {
       ?.result_json?.client_change_requests?.find((r) => r.id === body.requestId && r.kind === "drawing_parameters");
   if (isDrawingWrite || reviewingDrawing) {
     const index = reviewingDrawing ? reviewingDrawing.item_index : body.itemIndex;
-    const item = workspace.jobs.find((j) => j.id === body.jobId)?.result_json?.items?.[index];
-    const route = await drawingRoutes(supabase, [body.jobId]);
-    if (!item || route(body.jobId, item, index) !== "parametric")
+    const job = workspace.jobs.find((j) => j.id === body.jobId);
+    const item = job?.result_json?.items?.[index];
+    if (!item || (await drawingRoutes(supabase, [job]))(job.id, item, index) !== "parametric")
       throw editError("Dimension editing is paused for this item.", 409);
   }
   if (body.operation === "read_drawing") {
@@ -179,7 +179,7 @@ export async function clientProjectCommand({ supabase, user, body }) {
     const prefix = owner + "/derived/" + job.id + "/technical-drawings/";
     let svgUrl = null,
       previewUrl = null;
-    const route = await drawingRoutes(supabase, [job.id]);
+    const route = await drawingRoutes(supabase, [job]);
     if (
       drawing.svg_storage_path?.startsWith(prefix) &&
       /^[a-zA-Z0-9_-]+\.svg$/.test(drawing.svg_storage_path.slice(prefix.length)) &&

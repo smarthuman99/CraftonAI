@@ -471,7 +471,12 @@ const normalizeTechnicalDrawing = (item = {}) => {
     reviewStatus: drawing.review_status || drawing.reviewStatus || "pending_admin",
     currentRevision: drawing.current_revision || drawing.currentRevision || "R00",
     regenerationReason: drawing.regeneration_reason || "",
-    editableDimensions: Boolean(drawing.parametric_model || drawing.parameter_edit_id || drawing.svg_storage_path),
+    editableDimensions: Boolean(
+      drawing.engine === "parametric" ||
+      drawing.parametric_model ||
+      drawing.parameter_edit_id ||
+      drawing.svg_storage_path
+    ),
     specificationReviewRequired: Boolean(drawing.specification_review_required),
     revisions: Array.isArray(drawing.revisions) ? drawing.revisions : [],
     thumbnailRef: item.drawing_thumbnail_ref || null,

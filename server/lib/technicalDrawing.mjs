@@ -142,6 +142,12 @@ export function technicalDrawingEligible({ item = {}, file = null } = {}) {
   );
 }
 
+// A whole-file photo can identify one product. A multi-line source needs an image mapped to the line.
+export function parametricReferenceFile(job) {
+  if (job.result_json?.items?.length !== 1 || job.result_json?.source_items?.length > 1) return null;
+  return Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
+}
+
 export function technicalDrawingPendingItems(job = {}) {
   if (job.client_import_state && job.client_import_state !== "merged") return [];
   let result = job.result_json || {};
@@ -726,7 +732,7 @@ export async function generateIntakeDrawing(options) {
   if (protectedItem(item) || item.spreadsheet_review_status === "held" || !userId)
     throw new Error("Drawing is not editable.");
   const file = Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
-  const refs = await loadReferenceImages({ supabase, item, file });
+  const refs = await loadReferenceImages({ supabase, item, file: item.image_url || item.imageUrl ? null : parametricReferenceFile(job) });
   if (!refs.length) throw new Error("An item reference photo is required.");
   const cached = previous.regeneration_reason === "parameter_edit" && previous.parametric_model;
   const model = cached ? validateDrawingModel(cached) : await inferParametricModel(item, refs[0]);
@@ -787,6 +793,7 @@ export async function generateIntakeDrawing(options) {
     drawing_storage_path: pngPath,
     draft_storage_path: pngPath,
     svg_storage_path: svgPath,
+    engine: "parametric",
     model: model.provider,
     parametric_model: model,
     parametric_verification: verification,

@@ -26,6 +26,10 @@ test("attaches a manual image to one item without changing project workflow data
         technical_drawing: {
           status: "ai_concept",
           attempts: 2,
+          regeneration_reason: "parameter_edit",
+          parametric_model: { parts: [] },
+          parameter_edit_id: "edit",
+          svg_storage_path: "old.svg",
           drawing_storage_path: "old-drawing.png",
           revisions: [{ revision: "R00", storage_path: "old-drawing.png" }]
         }
@@ -53,6 +57,9 @@ test("attaches a manual image to one item without changing project workflow data
   assert.equal(patched.items[0].image_mapping_status, "manual_reference");
   assert.equal(patched.items[0].technical_drawing.status, "not_started");
   assert.equal(patched.items[0].technical_drawing.attempts, 0);
+  assert.equal(patched.items[0].technical_drawing.regeneration_reason, "reference_changed");
+  assert.equal(patched.items[0].technical_drawing.parametric_model, undefined);
+  assert.equal(patched.items[0].technical_drawing.svg_storage_path, undefined);
   assert.equal(patched.items[0].technical_drawing.drawing_storage_path, "");
   assert.deepEqual(patched.items[0].technical_drawing.revisions, result.items[0].technical_drawing.revisions);
   assert.deepEqual(patched.items[1], result.items[1]);

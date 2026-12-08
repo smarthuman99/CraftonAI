@@ -9,13 +9,45 @@ import { renderDrawingSvg, editDrawingParameters, modelVersion } from "../../sha
 import { buildEditPlan } from "../../shared/clientProjectEditing.mjs";
 import {
   generateIntakeDrawing,
+  parametricReferenceFile,
   technicalDrawingPendingItems,
   applyDrawingWorkerOutcome,
   drawingGeometryInputKey
 } from "./technicalDrawing.mjs";
 import { verifyProjectedDrawing } from "./parametricDrawingVerification.mjs";
 import { clientProjectCommand } from "./clientProjectEditing.mjs";
-import { drawingRoutes } from "./drawingRollout.mjs";
+import { drawingRoutes, enrollExtractedDrawingJob } from "./drawingRollout.mjs";
+
+function routingRegistry(jobs) {
+  const rows = new Map();
+  const table = {
+    upsert: async (row, options) => {
+      const key = row.job_id + "/" + row.item_id;
+      if (!rows.has(key) || !options?.ignoreDuplicates) rows.set(key, row);
+      return {};
+    },
+    select: () => ({
+      in: (_, ids) => {
+        const page = {
+          order: () => page,
+          range: async (a, b) => ({
+            data: [...rows.values()]
+              .filter((r) => ids.includes(r.job_id))
+              .slice(a, b + 1)
+              .map((r) => ({ ...r, intake_jobs: jobs.find((j) => j.id === r.job_id) }))
+          })
+        };
+        return page;
+      }
+    })
+  };
+  return {
+    from: (name) => {
+      assert.equal(name, "intake_drawing_pilots");
+      return table;
+    }
+  };
+}
 
 const spec = {
   id: "a",
@@ -55,6 +87,16 @@ function job(item = spec) {
   return { id: "j", project_id: "p", user_id: "u", status: "needs_review", result_json: { items: [item] } };
 }
 const sample = { version: modelVersion, parameters: parameters.map((p) => ({ ...p, source: "proposed" })), parts };
+test("multi-line FF&E cannot use the whole uploaded image as a product photo", () => {
+  const j = job(), file = { mime_type: "image/png", storage_bucket: "intake-files", storage_path: "sheet.png" };
+  j.intake_files = [file];
+  assert.equal(parametricReferenceFile(j), file);
+  j.result_json.items.push({ id: "second" });
+  assert.equal(parametricReferenceFile(j), null);
+  j.result_json.source_items = j.result_json.items;
+  j.result_json.items = [spec];
+  assert.equal(parametricReferenceFile(j), null);
+});
 test("dimension witnesses and labels follow edited shelf elevations, radii, diameters and repetitions", () => {
   const params = {
     width: 1000,
@@ -183,7 +225,9 @@ test("intake → private SVG and PNG → project edit → new revision uses cach
       ]
     });
   };
+  const j = job();
   const supabase = {
+    ...routingRegistry([j]),
     storage: {
       from: () => ({
         download: async () => ({ data: new Blob([photo], { type: "image/png" }) }),
@@ -195,8 +239,10 @@ test("intake → private SVG and PNG → project edit → new revision uses cach
       })
     }
   };
-  const j = job();
   try {
+    await enrollExtractedDrawingJob(supabase, j, { intake_type: "FFE_SCHEDULE" }, "auto");
+    const route = await drawingRoutes(supabase, [j], "auto");
+    assert.equal(route(j.id, spec, 0), "parametric");
     assert.equal(technicalDrawingPendingItems(j).length, 1);
     const draw = await generateIntakeDrawing({
       supabase,
@@ -298,17 +344,62 @@ test("geometry edits fail on impossible values and generated text cannot insert 
   assert.doesNotMatch(svg, /<one>/);
 });
 test("pilot and rollback route only the selected line and pause its queued redraw", async () => {
-  const db = {
-    from: () => ({ select: () => ({ in: () => ({ eq: async () => ({ data: [{ job_id: "j", item_id: "a" }] }) }) }) })
-  };
-  const run = await drawingRoutes(db, ["j"], "pilot"),
-    rollback = await drawingRoutes(db, ["j"], "legacy");
+  const j = job(),
+    db = routingRegistry([j]);
+  await db.from("intake_drawing_pilots").upsert({ job_id: j.id, item_id: "a", enabled: true });
+  await enrollExtractedDrawingJob(db, j, { intake_type: "FFE_SCHEDULE" }, "auto");
+  const run = await drawingRoutes(db, [j], "pilot"),
+    rollback = await drawingRoutes(db, [j], "legacy");
   const pending = { id: "a", technical_drawing: { regeneration_reason: "parameter_edit" } };
   assert.equal(run("j", pending, 0), "parametric");
   assert.equal(run("j", { id: "b" }, 1), "legacy");
   assert.equal(run("other", pending, 0), "paused");
   assert.equal(rollback("j", pending, 0), "paused");
   assert.equal(rollback("j", { id: "b" }, 1), "legacy");
+});
+test("only new schedules and confirmed same-project imports enter automatic drawing", async () => {
+  const original = job(),
+    source = { ...job(), id: "00000000-0000-4000-8000-000000000001", client_import_state: "processing" };
+  const db = routingRegistry([original, source]);
+  const item = { ...spec, source_import: { job_id: source.id, item_index: 0 } };
+  original.result_json.items = [item];
+  const engine = async () => (await drawingRoutes(db, [original], "auto"))(original.id, item, 0);
+  for (const mode of ["pilot", "legacy"]) {
+    await enrollExtractedDrawingJob(db, original, { intake_type: "FFE_SCHEDULE" }, mode);
+    assert.equal(await engine(), "legacy");
+  }
+  await enrollExtractedDrawingJob(db, original, { intake_type: "DESIGN_BRIEF" }, "auto");
+  assert.equal(await engine(), "legacy");
+  await enrollExtractedDrawingJob(db, source, { intake_type: "PROJECT_ADDITION" }, "auto");
+  source.client_import_state = "preview";
+  assert.deepEqual(technicalDrawingPendingItems(source), []);
+  assert.equal(await engine(), "legacy");
+  source.client_import_state = "merged";
+  assert.equal(await engine(), "parametric");
+  assert.equal(
+    (await drawingRoutes(db, [source], "auto"))(source.id, { ...spec, id: source.id + "-1" }, 0),
+    "parametric"
+  );
+  source.project_id = "other";
+  assert.equal(await engine(), "legacy");
+  const file = { intake_type: "PORTAL_FORM" };
+  original.brief_text = "Display project: Test\nSource: customer FF&E schedule upload";
+  await enrollExtractedDrawingJob(db, original, file, "auto");
+  assert.equal(await engine(), "parametric");
+  await db.from("intake_drawing_pilots").upsert({ job_id: original.id, item_id: spec.id, enabled: false });
+  assert.equal(await engine(), "legacy");
+  await db.from("intake_drawing_pilots").upsert({ job_id: original.id, item_id: "@ffe-intake", enabled: false });
+  await enrollExtractedDrawingJob(db, original, file, "auto");
+  assert.equal((await drawingRoutes(db, [original], "auto"))(original.id, { id: "another" }, 1), "legacy");
+  await assert.rejects(
+    enrollExtractedDrawingJob(
+      { from: () => ({ upsert: async () => ({ error: Error("offline") }) }) },
+      original,
+      file,
+      "auto"
+    ),
+    /offline/
+  );
 });
 test("database guard permits ordinary clarification changes but seals worker-owned model and revisions", async () => {
   const db = new PGlite();

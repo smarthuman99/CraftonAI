@@ -4,6 +4,8 @@ import {
   drawingGeometryInputKey,
   generateIntakeDrawing,
   generateTechnicalDrawingForItem,
+  parametricReferenceFile,
+  technicalDrawingEligible,
   technicalDrawingPendingItems
 } from "./lib/technicalDrawing.mjs";
 import { isJobAutomationActive } from "./lib/projectLifecycle.mjs";
@@ -50,12 +52,13 @@ async function findPendingItem() {
     .filter((entry) => entry.pending.length);
   const route = await drawingRoutes(
     supabase,
-    jobs.map(({ job }) => job.id)
+    jobs.map(({ job }) => job)
   );
   for (const { job, pending } of jobs) {
     for (const candidate of pending) {
       const engine = route(job.id, candidate.item, candidate.index);
       if (engine === "paused") continue;
+      if (engine === "parametric" && !technicalDrawingEligible({item: candidate.item, file: parametricReferenceFile(job)})) continue;
       const cached =
         engine === "parametric" &&
         candidate.item.technical_drawing?.regeneration_reason === "parameter_edit" &&
@@ -100,6 +103,7 @@ async function processPendingItem({ job, item, index, engine }) {
     ...items[index],
     technical_drawing: {
       ...previousDrawing,
+      engine,
       status: "generating",
       drawing_kind: "ai_concept",
       lifecycle_stage: "concept_generation",
@@ -129,6 +133,7 @@ async function processPendingItem({ job, item, index, engine }) {
     if (waitingForQuota) pausedUntil = Date.now() + retryAfterMs;
     drawing = {
       ...previousDrawing,
+      engine,
       status: waitingForQuota ? "waiting_for_quota" : "generation_failed",
       drawing_kind: "ai_concept",
       lifecycle_stage: "concept_generation",

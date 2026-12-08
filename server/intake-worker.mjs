@@ -8,6 +8,7 @@ import { reconcileSpreadsheetRows, applySpreadsheetCompleteness } from "./lib/in
 import { createSupabaseAdmin } from "./lib/supabaseAdmin.mjs";
 import { parseIntakeBrief } from "./lib/intakeProcessor.mjs";
 import { prepareInitialClientCompletion } from "./lib/intakeClientCompletion.mjs";
+import { enrollExtractedDrawingJob } from "./lib/drawingRollout.mjs";
 import { applyCustomerDelivery } from "../shared/intakeDelivery.mjs";
 import { bindIntakeResultToOwner } from "./lib/intakeOwnership.mjs";
 import {
@@ -176,6 +177,8 @@ async function processJob(job) {
     createdAt: completedAt
   });
   result = clientCompletion.result;
+  // Persist the drawing route before publishing rows that the drawing worker can claim.
+  await enrollExtractedDrawingJob(supabase, job, file);
   if (job.client_import_state === "processing") {
     // Additions are parsed in isolation. No project, BOM, payments or drawings
     // are changed until the client reviews and confirms this file.

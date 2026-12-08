@@ -95,6 +95,7 @@ export function patchIntakeItemReferenceResult({
   const nextDrawing = {
     ...previousDrawing,
     status: "not_started",
+    regeneration_reason: "reference_changed",
     drawing_kind: "ai_concept",
     lifecycle_stage: "concept_generation",
     review_status: "not_applicable",
@@ -115,6 +116,8 @@ export function patchIntakeItemReferenceResult({
     reference_updated_by: actorId,
     revisions: Array.isArray(previousDrawing.revisions) ? previousDrawing.revisions : []
   };
+  for (const key of ["parametric_model", "svg_storage_path", "parameter_edit_id", "diagnostic_geometry_path", "diagnostic_geometry_key"])
+    delete nextDrawing[key];
   const nextItem = {
     ...currentItem,
     image_url: "",

@@ -81,7 +81,9 @@ The intake worker extracts each furniture line and its source photo. The drawing
 
 Apply `supabase/migrations/20261208_parametric_drawing_edits.sql` alongside the existing project-editing migrations. Deploy the frontend and project editing API, and restart `worker:drawing` on the new version. The customer project editor and the staff intake detail both expose **Drawing dimensions**. Saving a dimension redraws the existing model and adds a revision. Projects in downstream review use a change request and supplier-approved drawings stay locked.
 
-The default `INTAKE_DRAWING_MODE=pilot` activates only furniture lines enabled in the private `intake_drawing_pilots` table. Disable a line there to pause new vector edits without touching prior revisions. Set `INTAKE_DRAWING_MODE=legacy` and restart the API and drawing worker to pause all queued vector edits while ordinary drawing jobs continue through the legacy generator. The editor can still download completed revisions.
+The default `INTAKE_DRAWING_MODE=auto` registers each newly extracted FF&E schedule in the service-only `intake_drawing_pilots` table before its rows become eligible. Additional files wait for import confirmation. Rows merged into an older job inherit the confirmed source job's route in the same project. Existing jobs keep their previous route. Held rows wait for review and rows without a reference image wait for one. Explicit per-line rules override the job rule (`item_id=@ffe-intake`). Replaying extraction preserves an explicit disable.
+
+To restore the individual pilot allowlist, set `INTAKE_DRAWING_MODE=pilot` in the server environment and restart the intake worker, drawing worker and API together. Use `legacy` to also suspend pilot edits. Completed revisions remain downloadable. Schedules first extracted while auto enrollment is disabled keep their original route when auto resumes.
 
 Run `npm run test:drawing` for drawing generation, revision editing, storage, verification and permission tests.
 
