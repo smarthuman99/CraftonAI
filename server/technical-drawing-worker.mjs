@@ -143,6 +143,8 @@ async function processPendingItem({ job, item, index, engine }) {
         ? "provider_quota_exceeded"
         : error?.name === "AbortError"
           ? "generation_timeout"
+          : error?.code === "DRAWING_RESPONSE_INCOMPLETE"
+            ? "incomplete_model_response"
           : error?.code === "DRAWING_LAYOUT_REVIEW"
             ? "drawing_layout_review"
             : "generation_failed",

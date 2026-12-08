@@ -26,7 +26,13 @@ export async function requestDrawingJson(prompt, img, model = visionModel()) {
     signal: AbortSignal.timeout(Number(process.env.THREE_VIEW_TIMEOUT_MS) || 180000),
     body: JSON.stringify({
       contents: [{ role: "user", parts: [{ text: prompt }, { inlineData: { mimeType: "image/png", data: img } }] }],
-      generationConfig: { temperature: 0, responseMimeType: "application/json", maxOutputTokens: 16384 }
+      generationConfig: {
+        temperature: 0,
+        responseMimeType: "application/json",
+        maxOutputTokens: 32768,
+        // Reserve capacity for the complete measurement table and geometry on Neon.
+        ...(/^gemini-4(?:\.\d+)?-neon(?:-|$)/i.test(model) && { thinkingConfig: { thinkingLevel: "LOW" } })
+      }
     })
   });
   if (!res.ok)
@@ -35,7 +41,10 @@ export async function requestDrawingJson(prompt, img, model = visionModel()) {
       retryAfterSeconds: Number(res.headers.get("retry-after")) || 0
     });
   const c = (await res.json()).candidates?.[0];
-  if (c?.finishReason !== "STOP") throw new Error("Incomplete Gemini drawing response.");
+  if (c?.finishReason !== "STOP") {
+    const reason = /^[A-Z_]{1,48}$/.test(c?.finishReason || "") ? c.finishReason : "NO_FINISH_REASON";
+    throw Object.assign(new Error("Incomplete Gemini drawing response: " + reason), { code: "DRAWING_RESPONSE_INCOMPLETE" });
+  }
   return JSON.parse(
     c.content.parts
       .filter((p) => !p.thought)

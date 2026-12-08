@@ -4,7 +4,7 @@ import sharp from "sharp";
 import { PGlite } from "@electric-sql/pglite";
 import { readFile } from "node:fs/promises";
 import { drawingDimensions } from "./drawingDimensions.mjs";
-import { resolveDrawingEvidence } from "./parametricInference.mjs";
+import { requestDrawingJson, resolveDrawingEvidence } from "./parametricInference.mjs";
 import { renderDrawingSvg, editDrawingParameters, modelVersion } from "../../shared/parametricDrawing.mjs";
 import { buildEditPlan } from "../../shared/clientProjectEditing.mjs";
 import {
@@ -87,6 +87,20 @@ function job(item = spec) {
   return { id: "j", project_id: "p", user_id: "u", status: "needs_review", result_json: { items: [item] } };
 }
 const sample = { version: modelVersion, parameters: parameters.map((p) => ({ ...p, source: "proposed" })), parts };
+test("Neon reserves output capacity and a truncated response never becomes a drawing", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async (_url, options) => {
+      const config = JSON.parse(options.body).generationConfig;
+      assert.equal(config.thinkingConfig.thinkingLevel, "LOW");
+      assert.equal(config.maxOutputTokens, 32768);
+      return Response.json({ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{text:"{}"}] } }] });
+    };
+    await assert.rejects(requestDrawingJson("test", "", "gemini-4-neon"), {code: "DRAWING_RESPONSE_INCOMPLETE", message: /MAX_TOKENS/});
+  } finally {
+    globalThis.fetch = original;
+  }
+});
 test("multi-line FF&E cannot use the whole uploaded image as a product photo", () => {
   const j = job(), file = { mime_type: "image/png", storage_bucket: "intake-files", storage_path: "sheet.png" };
   j.intake_files = [file];
