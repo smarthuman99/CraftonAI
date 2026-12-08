@@ -30,6 +30,7 @@ jobs:
       - name: Verify project editing and service copy
         run: |
           npm run test:project-editing
+          npm run test:drawing
           npm run test:intake
           npm run test:rfq
           npm run test:performance

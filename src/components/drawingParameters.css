@@ -1,0 +1,44 @@
+.drawing-parameter-preview {
+  margin: 0.5rem 0;
+}
+.drawing-parameter-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid #dcd7cf;
+}
+.drawing-parameter-preview figcaption {
+  margin-bottom: 0.45rem;
+}
+.drawing-parameters form {
+  display: grid;
+  gap: 0.8rem;
+}
+.drawing-parameters fieldset {
+  min-width: 0;
+  margin: 0.75rem 0;
+  padding: 0.85rem;
+  border: 1px solid #dcd7cf;
+}
+.drawing-parameter-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(4.5rem, 6.5rem);
+  align-items: center;
+  gap: 0.2rem 0.65rem;
+  padding: 0.4rem 0;
+}
+.drawing-parameter-field > small {
+  grid-column: 1 / -1;
+}
+.drawing-parameter-field small {
+  color: #615b51;
+}
+.drawing-parameter-field input {
+  width: 100%;
+  min-width: 0;
+  padding: 0.35rem;
+  font: inherit;
+}
+.drawing-parameters [role="status"] {
+  overflow-wrap: anywhere;
+}

@@ -34,6 +34,7 @@ import {
   mergeReviewPreviewUrls
 } from "./portalPerformance.mjs";
 const AdminWorkflowWorkspace = deferredWorkspace(() => import("./components/AdminWorkflowWorkspace"));
+import DrawingParameters from "./components/DrawingParameters.jsx";
 const ClientOrderDashboard = deferredWorkspace(() => import("./components/ClientOrderDashboard"));
 const ClientChangeReview = deferredWorkspace(() => import("./components/ClientChangeReview.jsx"));
 import { activeProjectJob, buildEditPlan, requiresProjectReview } from "../shared/clientProjectEditing.mjs";
@@ -470,6 +471,7 @@ const normalizeTechnicalDrawing = (item = {}) => {
     reviewStatus: drawing.review_status || drawing.reviewStatus || "pending_admin",
     currentRevision: drawing.current_revision || drawing.currentRevision || "R00",
     regenerationReason: drawing.regeneration_reason || "",
+    editableDimensions: Boolean(drawing.parametric_model || drawing.parameter_edit_id || drawing.svg_storage_path),
     specificationReviewRequired: Boolean(drawing.specification_review_required),
     revisions: Array.isArray(drawing.revisions) ? drawing.revisions : [],
     thumbnailRef: item.drawing_thumbnail_ref || null,
@@ -7410,6 +7412,16 @@ function App() {
         documents: []
       };
       if (body.operation === "read" || body.operation === "prepare_add") return workspace;
+      if (body.operation === "read_drawing") {
+        const drawing = jobs.find((j) => j.id === body.jobId)?.result_json?.items?.[body.itemIndex]?.technical_drawing;
+        return {
+          version: workspace.version,
+          parameters: drawing?.parametric_model?.parameters || [],
+          limitations: ["此演示项目未运行出图 worker。 / The demo does not run the drawing worker."],
+          status: drawing?.status,
+          readOnly: true
+        };
+      }
       if (body.operation === "queue_file" || body.referenceFileId)
         throw new Error("File uploads require a signed-in project account. This is a demo project.");
       if (body.version !== workspace.version) throw new Error("Project details changed. Reload the latest details.");
@@ -7434,7 +7446,7 @@ function App() {
       return { ok: true, outcome: plan.outcome };
     }
     const result = await callWorkflowAi(context.client, { ...body, action: "client_project_edit" });
-    if (body.operation !== "read" && body.operation !== "prepare_add") {
+    if (!["read", "prepare_add", "read_drawing"].includes(body.operation)) {
       if (prequoteWorkspaceLoadRef.current) await prequoteWorkspaceLoadRef.current;
       await loadPrequoteWorkspace({ background: true });
     }
@@ -9217,6 +9229,30 @@ function App() {
                         </button>
                       )}
 
+                      {projectJobs
+                        .filter(
+                          (source) =>
+                            selectedIntakeItem.item.sourceJobIds?.includes(source.id) || projectJobs.length === 1
+                        )
+                        .map((source) => {
+                          const idx = normalizeReviewJob(source).items.findIndex(
+                            (i) => i.id === selectedIntakeItem.item.id
+                          );
+                          const raw = safeJsonObject(source.result_json, {}).items?.[idx];
+                          return !raw ||
+                            !normalizeTechnicalDrawing(raw).editableDimensions ||
+                            !source.project_id ? null : (
+                            <DrawingParameters
+                              key={source.id + ":" + idx}
+                              lang={lang}
+                              projectId={source.project_id}
+                              jobId={source.id}
+                              itemIndex={idx}
+                              itemId={selectedIntakeItem.item.id}
+                              onCommand={handleClientProjectCommand}
+                            />
+                          );
+                        })}
                       <section className="intake-next-sheet-drawing-status">
                         <div>
                           <span>{label("图纸状态", "Drawing status")}</span>

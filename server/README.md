@@ -75,6 +75,16 @@ PDFs up to 250 MiB use Supabase TUS resumable upload with 6 MiB chunks. The Supa
 
 `intake-files` is shared with supplier shop drawings. Configure its size and MIME types through migrations, never during a workspace read. Supplier-specific file limits belong in the supplier upload validation and must not lower the shared bucket limit. The client intake page only marks Upload complete after the file metadata is saved; a selected file or failed upload stays at the Upload step.
 
+## Editable intake drawings
+
+The intake worker extracts each furniture line and its source photo. The drawing worker uses `PARAMETRIC_DRAWING_MODEL` and the existing Gemini credentials to identify measurements and propose a common millimetre model for the front, right and top views. The worker verifies the exported component bounds and dimension labels before saving a private SVG and PNG. Known FF&E dimensions, photo estimates, design proposals and user edits carry distinct source labels. Single-photo estimates and concealed construction need review.
+
+Apply `supabase/migrations/20261208_parametric_drawing_edits.sql` alongside the existing project-editing migrations. Deploy the frontend and project editing API, and restart `worker:drawing` on the new version. The customer project editor and the staff intake detail both expose **Drawing dimensions**. Saving a dimension redraws the existing model and adds a revision. Projects in downstream review use a change request and supplier-approved drawings stay locked.
+
+The default `INTAKE_DRAWING_MODE=pilot` activates only furniture lines enabled in the private `intake_drawing_pilots` table. Disable a line there to pause new vector edits without touching prior revisions. Set `INTAKE_DRAWING_MODE=legacy` and restart the API and drawing worker to pause all queued vector edits while ordinary drawing jobs continue through the legacy generator. The editor can still download completed revisions.
+
+Run `npm run test:drawing` for drawing generation, revision editing, storage, verification and permission tests.
+
 ## Local Run
 
 ```bash

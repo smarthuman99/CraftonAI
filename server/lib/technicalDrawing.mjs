@@ -1,4 +1,7 @@
 import sharp from "sharp";
+import { verifyProjectedDrawing } from "./parametricDrawingVerification.mjs";
+import { inferParametricModel } from "./parametricInference.mjs";
+import { renderDrawingSvg, validateDrawingModel } from "../../shared/parametricDrawing.mjs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QRCodeSVG } from "qrcode.react";
@@ -340,7 +343,9 @@ export function drawingGeometryInputKey(item, file) {
         dimensions: dimensionsText(item),
         references: sourceStorageReferences({ item, file }),
         imageHash: item.image_sha256,
-        imageUpdated: item.image_uploaded_at
+        imageUrl: item.image_url || item.imageUrl,
+        imageUpdated: item.image_uploaded_at,
+        parameterEdit: item.technical_drawing?.parameter_edit_id
       })
     )
     .digest("hex");
@@ -481,9 +486,14 @@ export function buildTechnicalDrawingSvg({
   const displayMaterial = compactText(material, 32);
   const generatedAt = new Date().toISOString().slice(0, 10);
   const traceability = itemTraceability({ item, job, itemIndex });
+  const vector = !formal && generatedImage.vectorSvg;
+  const vectorHeight = vector && Number(vector.match(/viewBox="0 0 1530 (\d+)"/)?.[1]);
+  const innerHeight = vectorHeight ? Math.ceil(vectorHeight * 1330 / 1530) : 815;
+  const extra = Math.max(0, innerHeight - 815);
+  const sheetHeight = 1300 + extra;
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1300" viewBox="0 0 2000 1300" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="${sheetHeight}" viewBox="0 0 2000 ${sheetHeight}" role="img" aria-labelledby="title desc">
   <title id="title">${svgText(name)} three-view furniture drawing</title>
   <desc id="desc">${svgText(statusEn)}. ${formal ? "Supplier geometry approved for manufacture." : "Concept geometry for visual reference only; specifications are taken from the submitted FF&amp;E source."}</desc>
   <defs>
@@ -492,18 +502,19 @@ export function buildTechnicalDrawingSvg({
       .brand{font:700 26px "Noto Sans CJK SC",Arial,sans-serif;letter-spacing:7px;fill:#211f1b}.label{font:700 14px "Noto Sans CJK SC",Arial,sans-serif;letter-spacing:2px;fill:#73695f}.value{font:600 22px "Noto Sans CJK SC",Arial,sans-serif;fill:#211f1b}.micro{font:600 12px "Noto Sans CJK SC",Arial,sans-serif;letter-spacing:1.5px;fill:#82786e}.stamp{font:700 19px "Noto Sans CJK SC",Arial,sans-serif;letter-spacing:2.5px;fill:${statusColor}}.trace-value{font:700 18px "Noto Sans CJK SC",Arial,sans-serif;letter-spacing:.5px;fill:#211f1b}.trace-id{font:600 14px "Noto Sans CJK SC",Arial,sans-serif;letter-spacing:1px;fill:#4a3525}
     </style>
   </defs>
-  <rect width="2000" height="1300" fill="#fff"/>
-  <rect x="24" y="24" width="1952" height="1252" fill="url(#grid)" stroke="#cfc8bd" stroke-width="2"/>
+  <rect width="2000" height="${sheetHeight}" fill="#fff"/>
+  <rect x="24" y="24" width="1952" height="${sheetHeight-48}" fill="url(#grid)" stroke="#cfc8bd" stroke-width="2"/>
   <text x="70" y="78" class="brand">THE CRAFTON</text>
   <text x="70" y="110" class="micro">CONTRACT FURNITURE TECHNICAL SPECIFICATION</text>
   <rect x="1450" y="52" width="500" height="68" rx="4" fill="#fff" stroke="${statusColor}" stroke-width="2"/>
   <text x="1475" y="80" class="stamp">${statusCn} / ${statusEn}</text>
   <text x="1475" y="104" class="micro" fill="${statusColor}">${statusNote}</text>
-  <rect x="60" y="140" width="1360" height="860" fill="#fff" stroke="#d8d2c8"/>
-  ${generatedImage.views && !formal ? dimensionedViewsSvg(generatedImage.views, drawingDimensions(item)) : `<image href="${generatedDataUrl}" x="80" y="160" width="1320" height="820" preserveAspectRatio="xMidYMid meet"/>`}
+  <rect x="60" y="140" width="1360" height="${860+extra}" fill="#fff" stroke="#d8d2c8"/>
+  ${vector ? vector.replace("<svg ", '<svg x="75" y="160" ').replace(/width="1530" height="\d+"/, 'width="1330" height="'+innerHeight+'"') : generatedImage.views && !formal ? dimensionedViewsSvg(generatedImage.views, drawingDimensions(item)) : `<image href="${generatedDataUrl}" x="80" y="160" width="1320" height="820" preserveAspectRatio="xMidYMid meet"/>`}
   ${generatedImage.views && !formal ? '<text x="80" y="1020" class="micro">DIMENSIONS IN mm · DO NOT SCALE DRAWING</text>' : ""}
   ${referencePanels(references)}
   ${trackingPanelSvg(traceability)}
+  <g transform="translate(0 ${extra})">
   <line x1="60" y1="1030" x2="1940" y2="1030" stroke="#bfb6a9" stroke-width="2"/>
   <line x1="60" y1="1150" x2="1940" y2="1150" stroke="#d8d2c8"/>
   <line x1="520" y1="1030" x2="520" y2="1260" stroke="#d8d2c8"/>
@@ -517,6 +528,7 @@ export function buildTechnicalDrawingSvg({
   <text x="540" y="1188" class="label">MATERIAL / FINISH</text><text x="540" y="1228" class="value">${svgText(displayMaterial)}</text>
   <text x="1000" y="1188" class="label">DRAWING BASIS</text><text x="1000" y="1228" class="value">${drawingBasis(item, formal)}</text>
   <text x="1470" y="1188" class="label">ISSUED</text><text x="1470" y="1228" class="value">${generatedAt}</text>
+  </g>
 </svg>`;
 }
 
@@ -706,6 +718,107 @@ export async function generateTechnicalDrawingForItem({ supabase, job, result, i
   };
 }
 
+// Retain the existing journal and PNG contract for thumbnails, portal exports and sign-off.
+export async function generateIntakeDrawing(options) {
+  const { supabase, job, result, item, itemIndex, userId } = options;
+  const previous = item.technical_drawing || {};
+  if (previous.diagnostic_geometry_path && !previous.parametric_model) return generateTechnicalDrawingForItem(options);
+  if (protectedItem(item) || item.spreadsheet_review_status === "held" || !userId)
+    throw new Error("Drawing is not editable.");
+  const file = Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
+  const refs = await loadReferenceImages({ supabase, item, file });
+  if (!refs.length) throw new Error("An item reference photo is required.");
+  const cached = previous.regeneration_reason === "parameter_edit" && previous.parametric_model;
+  const model = cached ? validateDrawingModel(cached) : await inferParametricModel(item, refs[0]);
+  const drawingJob = { ...job, result_json: result },
+    tracking = itemTraceability({ item, job: drawingJob, itemIndex });
+  const stamp = new Date().toISOString();
+  const token = clean(item.id || item.item_code || "item-" + (itemIndex + 1), 80).replace(/[^a-zA-Z0-9_-]+/g, "-");
+  const prefix = userId + "/derived/" + job.id + "/technical-drawings/" + token + "-vector-" + randomUUID();
+  const svgPath = prefix + ".svg",
+    pngPath = prefix + ".png";
+  // The existing private intake bucket accepts octet-stream; the download endpoint names the SVG.
+  const safeRefs = await Promise.all(
+    refs.map(async (ref) => ({
+      ...ref,
+      mimeType: "image/png",
+      dataBase64: (
+        await sharp(ref.buffer)
+          .rotate()
+          .resize({ width: 700, height: 700, fit: "inside", withoutEnlargement: true })
+          .png()
+          .toBuffer()
+      ).toString("base64")
+    }))
+  );
+  const svg = buildTechnicalDrawingSvg({
+    item,
+    job: drawingJob,
+    references: safeRefs,
+    itemIndex,
+    generatedImage: { vectorSvg: renderDrawingSvg(model, itemName(item)) }
+  });
+  const verification = verifyProjectedDrawing(svg, model);
+  const png = await renderTechnicalDrawingPng(svg);
+  const store = supabase.storage.from(DRAWING_BUCKET);
+  for (const [path, bytes, type] of [
+    [pngPath, png, "image/png"],
+    [svgPath, Buffer.from(svg), "application/octet-stream"]
+  ]) {
+    const { error } = await store.upload(path, bytes, { contentType: type, cacheControl: "3600", upsert: false });
+    if (error) {
+      if (path === svgPath) await store.remove([pngPath]);
+      throw new Error("Could not store drawing revision: " + error.message);
+    }
+  }
+  const prior = Array.isArray(previous.revisions) ? previous.revisions : [];
+  const revision =
+    "R" +
+    String(prior.reduce((max, r) => Math.max(max, Number(String(r.revision).replace(/^R/, "")) || 0), -1) + 1).padStart(
+      2,
+      "0"
+    );
+  return {
+    status: "ai_concept",
+    drawing_kind: "ai_concept",
+    lifecycle_stage: "concept_reference",
+    review_status: "reference_only",
+    storage_bucket: DRAWING_BUCKET,
+    drawing_storage_path: pngPath,
+    draft_storage_path: pngPath,
+    svg_storage_path: svgPath,
+    model: model.provider,
+    parametric_model: model,
+    parametric_verification: verification,
+    parameter_edit_id: previous.parameter_edit_id,
+    prompt_version: model.version,
+    geometry_input_key: drawingGeometryInputKey(item, file),
+    generated_at: stamp,
+    current_revision: revision,
+    tracking_id: tracking.trackingId,
+    tracking_url: tracking.trackingUrl,
+    sku: tracking.sku,
+    traceability_embedded: true,
+    intake_job_id: job.id,
+    item_index: itemIndex,
+    source_count: refs.length,
+    source_images: refs.map((r) => ({ storage_bucket: r.bucket, storage_path: r.path, mime_type: r.mimeType })),
+    revisions: [
+      ...prior,
+      {
+        revision,
+        kind: "ai_concept",
+        source: "ai",
+        review_status: "reference_only",
+        storage_bucket: DRAWING_BUCKET,
+        storage_path: pngPath,
+        svg_storage_path: svgPath,
+        created_at: stamp
+      }
+    ],
+    attempts: Number(previous.attempts || 0) + 1
+  };
+}
 export function formalizeTechnicalDrawing(drawing = {}, { approvedBy = "Cho", approvedById = null } = {}) {
   const normalized = normalizeDrawing(drawing);
   const supplierRevision = (Array.isArray(normalized.revisions) ? normalized.revisions : [])

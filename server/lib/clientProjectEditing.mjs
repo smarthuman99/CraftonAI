@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import sharp from "sharp";
+import { drawingRoutes } from "./drawingRollout.mjs";
 import { reviewSpreadsheetRow } from "./intakeSpreadsheetCompleteness.mjs";
 import {
   activeProjectJob,
   buildEditPlan,
   editError,
   importCandidates,
-  requiresProjectReview
+  requiresProjectReview,
+  protectedItem
 } from "../../shared/clientProjectEditing.mjs";
 
 export const isProjectEditorStaff = (user) =>
@@ -153,6 +155,63 @@ export async function clientProjectCommand({ supabase, user, body }) {
   if (!body.projectId) throw editError("Select a project first.");
   const workspace = await loadClientProjectWorkspace({ supabase, user, projectId: body.projectId });
   if (body.operation === "read") return presentWorkspace(supabase, workspace);
+  const isDrawingWrite = ["edit_drawing", "queue_vector_drawing"].includes(body.operation);
+  const reviewingDrawing =
+    body.operation === "review_request" &&
+    body.status === "resolved" &&
+    workspace.jobs
+      .find((j) => j.id === body.jobId)
+      ?.result_json?.client_change_requests?.find((r) => r.id === body.requestId && r.kind === "drawing_parameters");
+  if (isDrawingWrite || reviewingDrawing) {
+    const index = reviewingDrawing ? reviewingDrawing.item_index : body.itemIndex;
+    const item = workspace.jobs.find((j) => j.id === body.jobId)?.result_json?.items?.[index];
+    const route = await drawingRoutes(supabase, [body.jobId]);
+    if (!item || route(body.jobId, item, index) !== "parametric")
+      throw editError("Dimension editing is paused for this item.", 409);
+  }
+  if (body.operation === "read_drawing") {
+    const job = workspace.jobs.find((j) => j.id === body.jobId && activeProjectJob(j));
+    const item = Number.isInteger(body.itemIndex) && job?.result_json?.items?.[body.itemIndex];
+    if (!item || (item.id || `DRAFT-ITEM-${body.itemIndex + 1}`) !== body.itemId)
+      throw editError("Furniture line unavailable.", 404);
+    const drawing = item.technical_drawing || {};
+    const owner = job.user_id || job.requested_by || workspace.project.user_id;
+    const prefix = owner + "/derived/" + job.id + "/technical-drawings/";
+    let svgUrl = null,
+      previewUrl = null;
+    const route = await drawingRoutes(supabase, [job.id]);
+    if (
+      drawing.svg_storage_path?.startsWith(prefix) &&
+      /^[a-zA-Z0-9_-]+\.svg$/.test(drawing.svg_storage_path.slice(prefix.length)) &&
+      drawing.svg_storage_path === drawing.draft_storage_path?.replace(/\.png$/, ".svg")
+    ) {
+      const { data, error } = await supabase.storage
+        .from("intake-files")
+        .createSignedUrl(drawing.svg_storage_path, 900, { download: true });
+      if (error) throw error;
+      svgUrl = data.signedUrl;
+      const preview = await supabase.storage.from("intake-files").createSignedUrl(drawing.draft_storage_path, 900);
+      if (preview.error) throw preview.error;
+      previewUrl = preview.data.signedUrl;
+    }
+    return {
+      version: workspace.version,
+      parameters: drawing.parametric_model?.parameters || [],
+      limitations: drawing.parametric_model?.limitations || [],
+      status: drawing.status || "pending",
+      requiresReview: workspace.requiresReview,
+      svgUrl,
+      previewUrl,
+      revision: drawing.current_revision || null,
+      readOnly:
+        route(job.id, item, body.itemIndex) !== "parametric" ||
+        (workspace.project.lifecycle_status && workspace.project.lifecycle_status !== "active") ||
+        protectedItem(item) ||
+        item.spreadsheet_review_status === "held" ||
+        drawing.drawing_kind === "supplier_shop_drawing" ||
+        Boolean(drawing.formal_storage_path)
+    };
+  }
   if (body.operation === "prepare_add") {
     return {
       project: { lifecycle_status: workspace.project.lifecycle_status },

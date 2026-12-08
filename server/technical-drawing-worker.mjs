@@ -2,10 +2,13 @@ import { createSupabaseAdmin } from "./lib/supabaseAdmin.mjs";
 import {
   applyDrawingWorkerOutcome,
   drawingGeometryInputKey,
+  generateIntakeDrawing,
   generateTechnicalDrawingForItem,
   technicalDrawingPendingItems
 } from "./lib/technicalDrawing.mjs";
 import { isJobAutomationActive } from "./lib/projectLifecycle.mjs";
+
+import { drawingRoutes } from "./lib/drawingRollout.mjs";
 
 const supabase = createSupabaseAdmin();
 const intervalMs = Number(process.env.THREE_VIEW_WORKER_INTERVAL_MS || 12000);
@@ -41,12 +44,25 @@ async function findPendingItem() {
     .range(scanOffset, scanOffset + scanLimit - 1);
   if (error) throw error;
 
-  for (const job of data || []) {
-    if (!isJobAutomationActive(job)) continue;
-    const pending = technicalDrawingPendingItems(job);
-    if (pending.length) {
+  const jobs = (data || [])
+    .filter(isJobAutomationActive)
+    .map((job) => ({ job, pending: technicalDrawingPendingItems(job) }))
+    .filter((entry) => entry.pending.length);
+  const route = await drawingRoutes(
+    supabase,
+    jobs.map(({ job }) => job.id)
+  );
+  for (const { job, pending } of jobs) {
+    for (const candidate of pending) {
+      const engine = route(job.id, candidate.item, candidate.index);
+      if (engine === "paused") continue;
+      const cached =
+        engine === "parametric" &&
+        candidate.item.technical_drawing?.regeneration_reason === "parameter_edit" &&
+        candidate.item.technical_drawing?.parametric_model;
+      if (!cached && (!process.env.GEMINI_API_KEY || Date.now() < pausedUntil)) continue;
       scanOffset = 0;
-      return { job, ...pending[0] };
+      return { job, ...candidate, engine };
     }
   }
   scanOffset = data?.length === scanLimit ? scanOffset + scanLimit : 0;
@@ -69,7 +85,7 @@ async function saveResult(jobId, result, expectedVersion) {
   return data.updated_at;
 }
 
-async function processPendingItem({ job, item, index }) {
+async function processPendingItem({ job, item, index, engine }) {
   const result = readResult(job.result_json);
   const items = Array.isArray(result.items) ? [...result.items] : [];
   const previousDrawing = item.technical_drawing || {};
@@ -97,7 +113,8 @@ async function processPendingItem({ job, item, index }) {
   let drawing;
 
   try {
-    drawing = await generateTechnicalDrawingForItem({
+    const generate = engine === "parametric" ? generateIntakeDrawing : generateTechnicalDrawingForItem;
+    drawing = await generate({
       supabase,
       job,
       result,
@@ -157,7 +174,7 @@ async function processPendingItem({ job, item, index }) {
 }
 
 async function tick() {
-  if (running || !process.env.GEMINI_API_KEY || Date.now() < pausedUntil) return;
+  if (running) return;
   running = true;
   try {
     const pending = await findPendingItem();
@@ -172,7 +189,9 @@ if (runOnce) {
 } else {
   console.log(`Crafton Technical Drawing Worker running every ${intervalMs}ms`);
   if (!process.env.GEMINI_API_KEY) {
-    console.warn("GEMINI_API_KEY is not configured; drawing jobs will remain pending until it is added.");
+    console.warn(
+      "GEMINI_API_KEY is not configured. New model generation is paused; saved parameter edits can still redraw."
+    );
   }
   await tick();
   setInterval(() => tick().catch((error) => console.error("Technical Drawing Worker tick failed:", error)), intervalMs);

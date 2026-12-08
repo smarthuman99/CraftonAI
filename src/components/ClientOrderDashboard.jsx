@@ -1516,6 +1516,15 @@ function ClientProjectDetail({
                         {copy(lang, "编辑家具", "Edit item")}
                       </button>
                     )}
+                    {onProjectCommand && !drawingIsFormal && drawing.editableDimensions && (
+                      <button
+                        type="button"
+                        className="client-project-tool"
+                        onClick={() => setEditTarget({ mode: "dimensions", jobId: job.id, itemIndex })}
+                      >
+                        {copy(lang, "图纸尺寸", "Drawing dimensions")}
+                      </button>
+                    )}
                     {itemActions ? (
                       <button type="button" onClick={() => setActionSheet(answerBatchKey(job))}>
                         {copy(lang, "待处理", "Need action")} · {itemActions}

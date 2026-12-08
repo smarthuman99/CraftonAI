@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { ImagePlus } from "lucide-react";
 import { itemFields, protectedItem } from "../../shared/clientProjectEditing.mjs";
 import { customerServiceError } from "../customerServiceCopy.js";
+import DrawingParameters from "./DrawingParameters.jsx";
 import "./clientProjectEditor.css";
 
 const copy = (lang, cn, en) => (lang === "Cn" ? cn : en);
@@ -96,6 +97,16 @@ export function ChangeRequestList({ lang, jobs = [] }) {
                 </span>
               </div>
               <small>{new Date(request.created_at).toLocaleString(lang === "Cn" ? "zh-HK" : "en-GB")}</small>
+              {request.kind === "drawing_parameters" && (
+                <p>
+                  {Object.entries(request.changes || {})
+                    .map(([k, v]) => {
+                      const p = request.before_parameters?.find((p) => p.key === k);
+                      return (p?.label || k) + " " + p?.value + " → " + v + " " + (p?.unit || "");
+                    })
+                    .join(" · ") || copy(lang, "生成可编辑三视图", "Generate editable views")}
+                </p>
+              )}
               {request.kind === "item" && (
                 <dl className="client-change-diff">
                   {fields
@@ -558,9 +569,11 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
       ? t("编辑项目", "Edit project")
       : target.mode === "item"
         ? t("编辑家具", "Edit item")
-        : target.mode === "requests"
-          ? t("变更申请", "Change requests")
-          : t("添加 FF&E 文件", "Add FF&E files");
+        : target.mode === "dimensions"
+          ? t("图纸尺寸", "Drawing dimensions")
+          : target.mode === "requests"
+            ? t("变更申请", "Change requests")
+            : t("添加 FF&E 文件", "Add FF&E files");
   return createPortal(
     <div
       className={`client-edit-overlay ${target.mode === "project" || adding ? "is-modal" : ""} ${adding ? "client-add-furniture" : ""}`}
@@ -757,6 +770,17 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
                       </button>
                     </footer>
                   </form>
+                )}
+                {target.mode === "dimensions" && rawItem && (
+                  <DrawingParameters
+                    lang={lang}
+                    projectId={project.projectId}
+                    jobId={target.jobId}
+                    itemIndex={target.itemIndex}
+                    itemId={rawItem.id || `DRAFT-ITEM-${target.itemIndex + 1}`}
+                    onCommand={onCommand}
+                    initialOpen
+                  />
                 )}
                 {target.mode === "item" &&
                   (draft ? (
