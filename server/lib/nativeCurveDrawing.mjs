@@ -179,8 +179,9 @@ export function renderNative(model) {
     for (const b of extra) {
       const p = v.parts.find((p) => p.id === b.part),
         ax = projectionAxes[name].indexOf(b.axis);
-      const lo = p.box[ax],
-        hi = b.kind === "elevation" ? v.size[ax] : p.box[ax + 2];
+      const other = b.neighbor && v.parts.find((q) => q.id === b.neighbor);
+      const lo = other ? (p.box[ax] + p.box[ax + 2]) / 2 : p.box[ax],
+        hi = other ? (other.box[ax] + other.box[ax + 2]) / 2 : b.kind === "elevation" ? v.size[ax] : p.box[ax + 2];
       const prm = model.parameters.find((q) => q.key === b.key);
       marks.push({ axis: ax, lo, hi, edge: p.box[1 - ax], label: prm.label + " " + f(prm.value), key: b.key });
     }
@@ -233,7 +234,22 @@ export function renderNative(model) {
         15
       );
   }
-  let y = Math.max(885, 540 + rows.length * 31);
+  let y = Math.max(910, 540 + rows.length * 31);
+  const levels = model.bindings
+    .filter((b) => b.kind === "elevation" && /shelf|countertop|worktop/.test(b.part))
+    .map((b) => ({ b, p: layout.front.parts.find((p) => p.id === b.part) }))
+    .filter((e) => e.p)
+    .sort((a, b) => a.p.box[1] - b.p.box[1]);
+  for (let j = 1; j < levels.length; j++) {
+    const a = levels[j - 1],
+      b = levels[j],
+      gap = b.p.box[1] - a.p.box[3];
+    if (gap >= 0) {
+      const label = (e) => model.parameters.find((p) => p.key === e.b.key).label.replace(/离地|高度|标高|顶面/g, "");
+      body += text(40, y, label(b) + " 至 " + label(a) + "底面净空   " + Number(gap.toFixed(1)) + " mm", 16);
+      y += 25;
+    }
+  }
   for (const a of model.photo_audit || []) {
     body += text(40, y, a.summary, 16);
     y += 25;

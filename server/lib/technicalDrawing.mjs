@@ -3,7 +3,8 @@ import { verifyProjectedDrawing } from "./parametricDrawingVerification.mjs";
 import { inferParametricModel } from "./parametricInference.mjs";
 import { inferNativeDrawing } from "./nativeCurveInference.mjs";
 import { renderNative, verifyNative } from "./nativeCurveDrawing.mjs";
-import { nativeCurveVersion } from "../../shared/nativeCurveDimensions.mjs";
+import { nativeCurveVersion, refreshNativeAudit } from "../../shared/nativeCurveDimensions.mjs";
+import { auditDiscGrid, applyDrawingIntent } from "./nativeDiscGrid.mjs";
 import { renderDrawingSvg, validateDrawingModel } from "../../shared/parametricDrawing.mjs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -737,11 +738,16 @@ export async function generateIntakeDrawing(options) {
   const file = Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
   const refs = await loadReferenceImages({ supabase, item, file: item.image_url || item.imageUrl ? null : parametricReferenceFile(job) });
   if (!refs.length) throw new Error("An item reference photo is required.");
-  const cached = previous.regeneration_reason === "parameter_edit" && previous.parametric_model;
+  const cached = ["parameter_edit","photo_recheck"].includes(previous.regeneration_reason) && previous.parametric_model;
   const model = cached
     ? (cached.version === nativeCurveVersion ? structuredClone(cached) : validateDrawingModel(cached))
     : process.env.INTAKE_CURVE_ENGINE === "legacy" ? await inferParametricModel(item, refs[0]) : await inferNativeDrawing(item, refs[0]);
   const native = model.version === nativeCurveVersion;
+  if (native && (!cached || previous.regeneration_reason === "photo_recheck") && !model.photo_audit.some(r=>r.method==="circle_grid")) {
+    applyDrawingIntent(model, item.drawing_design_intent);
+    await auditDiscGrid(model, refs[0].buffer, item.drawing_design_intent);
+    refreshNativeAudit(model);
+  }
   const original = model.original_svg;
   delete model.original_svg;
   const drawingJob = { ...job, result_json: result },

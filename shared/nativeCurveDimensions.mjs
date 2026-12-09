@@ -4,6 +4,75 @@ export const boxUnion = (boxes) => [0, 1, 2, 3].map((i) => (i < 2 ? Math.min : M
 const invalid = (text) => {
   throw Object.assign(new Error(text), { statusCode: 422 });
 };
+export function refreshNativeAudit(model) {
+  const notes = new Set(model.photo_audit.map((r) => r.summary));
+  const front = nativeLayout(model).front,
+    params = new Map(model.parameters.map((p) => [p.key, p]));
+  model.photo_audit = model.photo_audit.map((r) => {
+    if (r.method === "circle_grid" && model.disc_grid) {
+      const g = model.disc_grid,
+        boxes = new Map(front.parts.map((p) => [p.id, p.box])),
+        h = [],
+        v = [];
+      for (const [i, id] of g.ids.entries()) {
+        const p = boxes.get(id);
+        for (const [j, dest, axis] of [
+          [i % g.cols ? i - 1 : -1, h, 0],
+          [i - g.cols, v, 1]
+        ])
+          if (j >= 0) {
+            const q = boxes.get(g.ids[j]);
+            dest.push(
+              (p[axis + 2] - p[axis] + (q[axis + 2] - q[axis])) /
+                Math.abs(p[axis] + p[axis + 2] - q[axis] - q[axis + 2])
+            );
+          }
+      }
+      const mid = (a) => {
+        a.sort((l, r) => l - r);
+        return (a[Math.floor(a.length / 2)] + a[Math.floor((a.length - 1) / 2)]) / 2;
+      };
+      const after = { horizontal: mid(h), vertical: mid(v) },
+        status =
+          Math.max(Math.abs(after.horizontal - r.photo_horizontal), Math.abs(after.vertical - r.photo_vertical)) > 0.06
+            ? "review"
+            : "consistent";
+      return {
+        ...r,
+        after,
+        status,
+        summary:
+          "圆饰 " +
+          g.cols +
+          "×" +
+          g.rows +
+          "；直径/水平中心距：照片 " +
+          r.photo_horizontal.toFixed(3) +
+          "，图纸 " +
+          after.horizontal.toFixed(3) +
+          (status === "review" ? "，间距待复核" : "")
+      };
+    }
+    const p = params.get(r.key);
+    if (!p || !r.observed_mm || r.after_mm === p.value) return r;
+    const residual = Math.abs(p.value - r.observed_mm) / r.observed_mm;
+    return {
+      ...r,
+      after_mm: p.value,
+      residual,
+      status: residual > 0.06 ? "review" : "consistent",
+      summary:
+        p.label +
+        "：原照估算 " +
+        r.observed_mm +
+        " mm，图中 " +
+        p.value +
+        " mm" +
+        (residual > 0.06 ? "，比例待复核" : "")
+    };
+  });
+  model.limitations = [...model.limitations.filter((s) => !notes.has(s)), ...model.photo_audit.map((r) => r.summary)];
+}
 export function nativeLayout(model) {
   const vals = Object.fromEntries(model.parameters.map((p) => [p.key, p.value]));
   if (Object.values(vals).some((x) => !Number.isFinite(x) || x <= 0 || x > 100000))
@@ -24,7 +93,7 @@ export function nativeLayout(model) {
         hi = axisIndex + 2;
       // Adjacent components that touch an edited shelf or plinth follow the contact plane.
       const contacts = [];
-      for (const binding of model.bindings.filter((b) => b.axis === axis || b.extraAxes?.includes(axis))) {
+      for (const binding of model.bindings.filter((b) => !b.grid && (b.axis === axis || b.extraAxes?.includes(axis)))) {
         for (const part of placed.filter((p) => p.id === binding.part || binding.peers?.includes(p.id))) {
           const from = part.original[axisIndex],
             to = part.original[hi],
@@ -59,6 +128,41 @@ export function nativeLayout(model) {
           const hit = contacts.find(([id, old]) => id !== p.id && Math.abs(old - p.original[i]) < 0.08);
           if (hit) p.box[i] = hit[2];
         }
+    }
+    if (model.disc_grid) {
+      const pattern = model.disc_grid,
+        diameter = vals[pattern.diameter],
+        px = vals[pattern.pitchX],
+        py = vals[pattern.pitchY];
+      if (Math.min(px, py) < diameter) invalid("Repeating discs would overlap.");
+      for (const p of placed) {
+        const index = pattern.ids.indexOf(p.id);
+        if (index < 0) continue;
+        const col = index % pattern.cols,
+          row = Math.floor(index / pattern.cols),
+          cell = pattern.columns[col];
+        const x = cell.origin * vals.width + cell.offset * px,
+          y = pattern.centerY * vals.height + (row - (pattern.rows - 1) / 2) * py;
+        const bounds = [
+          cell.lo * vals.width,
+          pattern.top * vals.height,
+          cell.hi * vals.width,
+          pattern.bottom * vals.height
+        ];
+        if (
+          x - diameter / 2 < bounds[0] - 0.1 ||
+          x + diameter / 2 > bounds[2] + 0.1 ||
+          y - diameter / 2 < bounds[1] - 0.1 ||
+          y + diameter / 2 > bounds[3] + 0.1
+        )
+          invalid("Circular pattern exceeds its panel.");
+        for (const [i, axis] of axes.entries())
+          if (axis === "width" || axis === "height") {
+            const center = axis === "width" ? x : y;
+            p.box[i] = center - diameter / 2;
+            p.box[i + 2] = center + diameter / 2;
+          }
+      }
     }
     for (const p of placed) {
       const b = p.bounds,

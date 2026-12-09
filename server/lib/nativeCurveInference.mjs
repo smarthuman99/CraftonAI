@@ -124,6 +124,7 @@ export function checkPhoto(model, response, gray) {
       key: p.key,
       plane: String(c.plane || "").slice(0, 100),
       reference: c.reference,
+      reference_mm: reference,
       before_mm: p.value
     };
     if (
