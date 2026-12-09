@@ -1,4 +1,5 @@
 import { drawingAnnotations, projectedBox, renderAnnotations } from "./drawingAnnotations.mjs";
+import { nativeCurveVersion, nativeLayout } from "./nativeCurveDimensions.mjs";
 
 const views = ["front", "side", "plan"];
 export const axes = ["width", "depth", "height"];
@@ -233,7 +234,18 @@ export function editDrawingParameters(model, changes, by, at) {
     parameters[i] = { ...p, value: num(scalar(p.formula, values, new Set())), source: "derived" };
   }
   const next = { ...model, parameters };
-  evaluate(next);
+  if (next.version === nativeCurveVersion) {
+    nativeLayout(next);
+    const priorAudit = new Set((next.photo_audit || []).map(r=>r.summary));
+    next.photo_audit = (next.photo_audit || []).map(r=>{
+      const p=parameters.find(p=>p.key===r.key);
+      if (!p || !r.observed_mm) return r;
+      const residual=Math.abs(p.value-r.observed_mm)/r.observed_mm;
+      return {...r,after_mm:p.value,residual,status:residual>.06?"review":"consistent",
+        summary:p.label+"：原照估算 "+r.observed_mm+" mm，图中 "+p.value+" mm"+(residual>.06?"，比例待复核":"")};
+    });
+    next.limitations=[...(next.limitations||[]).filter(s=>!priorAudit.has(s)),...next.photo_audit.map(r=>r.summary)];
+  } else evaluate(next);
   return next;
 }
 export const validateDrawingModel = (model) => {

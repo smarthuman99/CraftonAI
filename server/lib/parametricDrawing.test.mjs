@@ -223,7 +223,10 @@ test("independent pixel ratios need parallel segments and a known reference", ()
   assert.equal(solve().at(-1).source, "proposed");
   assert.equal(solve().find((p) => p.key === "height").source, "proposed");
 });
-test("intake → private SVG and PNG → project edit → new revision uses cached geometry", async () => {
+test("legacy intake → private SVG and PNG → project edit → new revision uses cached geometry", async (t) => {
+  const priorEngine = process.env.INTAKE_CURVE_ENGINE;
+  process.env.INTAKE_CURVE_ENGINE = "legacy";
+  t.after(() => { if (priorEngine === undefined) delete process.env.INTAKE_CURVE_ENGINE; else process.env.INTAKE_CURVE_ENGINE = priorEngine; });
   const photo = await sharp({ create: { width: 100, height: 100, channels: 3, background: "white" } })
     .png()
     .toBuffer();

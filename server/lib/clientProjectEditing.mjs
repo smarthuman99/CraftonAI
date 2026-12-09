@@ -178,6 +178,7 @@ export async function clientProjectCommand({ supabase, user, body }) {
     const owner = job.user_id || job.requested_by || workspace.project.user_id;
     const prefix = owner + "/derived/" + job.id + "/technical-drawings/";
     let svgUrl = null,
+      nativeSvgUrl = null,
       previewUrl = null;
     const route = await drawingRoutes(supabase, [job]);
     if (
@@ -193,6 +194,11 @@ export async function clientProjectCommand({ supabase, user, body }) {
       const preview = await supabase.storage.from("intake-files").createSignedUrl(drawing.draft_storage_path, 900);
       if (preview.error) throw preview.error;
       previewUrl = preview.data.signedUrl;
+      const raw = drawing.native_svg_storage_path;
+      if (raw?.startsWith(prefix) && /^[a-zA-Z0-9_-]+-native\.svg$/.test(raw.slice(prefix.length)) && drawing.revisions?.some(r=>r.native_svg_storage_path===raw)) {
+        const signed = await supabase.storage.from("intake-files").createSignedUrl(raw, 900, {download:true});
+        nativeSvgUrl = signed.data?.signedUrl || null;
+      }
     }
     return {
       version: workspace.version,
@@ -201,6 +207,7 @@ export async function clientProjectCommand({ supabase, user, body }) {
       status: drawing.status || "pending",
       requiresReview: workspace.requiresReview,
       svgUrl,
+      nativeSvgUrl,
       previewUrl,
       revision: drawing.current_revision || null,
       readOnly:

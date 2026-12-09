@@ -158,6 +158,11 @@ export default function DrawingParameters({
                   {t("下载尺寸 SVG", "Download dimensioned SVG")}
                 </a>
               )}
+              {data.nativeSvgUrl && (
+                <a className="client-project-tool" href={data.nativeSvgUrl} download>
+                  {t("下载 Gemini 原生 SVG", "Download original Gemini SVG")}
+                </a>
+              )}
               {pending && <p>{t("图纸正在排队或生成中。", "Drawing queued or generating.")}</p>}
               {!data.readOnly && !pending && (
                 <button

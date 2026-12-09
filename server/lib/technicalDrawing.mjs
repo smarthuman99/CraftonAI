@@ -1,6 +1,9 @@
 import sharp from "sharp";
 import { verifyProjectedDrawing } from "./parametricDrawingVerification.mjs";
 import { inferParametricModel } from "./parametricInference.mjs";
+import { inferNativeDrawing } from "./nativeCurveInference.mjs";
+import { renderNative, verifyNative } from "./nativeCurveDrawing.mjs";
+import { nativeCurveVersion } from "../../shared/nativeCurveDimensions.mjs";
 import { renderDrawingSvg, validateDrawingModel } from "../../shared/parametricDrawing.mjs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -728,14 +731,19 @@ export async function generateTechnicalDrawingForItem({ supabase, job, result, i
 export async function generateIntakeDrawing(options) {
   const { supabase, job, result, item, itemIndex, userId } = options;
   const previous = item.technical_drawing || {};
-  if (previous.diagnostic_geometry_path && !previous.parametric_model) return generateTechnicalDrawingForItem(options);
+  if (process.env.INTAKE_CURVE_ENGINE === "legacy" && previous.diagnostic_geometry_path && !previous.parametric_model) return generateTechnicalDrawingForItem(options);
   if (protectedItem(item) || item.spreadsheet_review_status === "held" || !userId)
     throw new Error("Drawing is not editable.");
   const file = Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
   const refs = await loadReferenceImages({ supabase, item, file: item.image_url || item.imageUrl ? null : parametricReferenceFile(job) });
   if (!refs.length) throw new Error("An item reference photo is required.");
   const cached = previous.regeneration_reason === "parameter_edit" && previous.parametric_model;
-  const model = cached ? validateDrawingModel(cached) : await inferParametricModel(item, refs[0]);
+  const model = cached
+    ? (cached.version === nativeCurveVersion ? structuredClone(cached) : validateDrawingModel(cached))
+    : process.env.INTAKE_CURVE_ENGINE === "legacy" ? await inferParametricModel(item, refs[0]) : await inferNativeDrawing(item, refs[0]);
+  const native = model.version === nativeCurveVersion;
+  const original = model.original_svg;
+  delete model.original_svg;
   const drawingJob = { ...job, result_json: result },
     tracking = itemTraceability({ item, job: drawingJob, itemIndex });
   const stamp = new Date().toISOString();
@@ -762,20 +770,24 @@ export async function generateIntakeDrawing(options) {
     job: drawingJob,
     references: safeRefs,
     itemIndex,
-    generatedImage: { vectorSvg: renderDrawingSvg(model, itemName(item)) }
+    generatedImage: { vectorSvg: native ? renderNative(model) : renderDrawingSvg(model, itemName(item)) }
   });
-  const verification = verifyProjectedDrawing(svg, model);
+  const verification = native ? verifyNative(svg, model) : verifyProjectedDrawing(svg, model);
   const png = await renderTechnicalDrawingPng(svg);
   const store = supabase.storage.from(DRAWING_BUCKET);
+  const originalPath = original ? prefix + "-native.svg" : cached && (previous.native_svg_storage_path || previous.revisions?.at(-1)?.native_svg_storage_path);
+  const uploaded = [];
   for (const [path, bytes, type] of [
     [pngPath, png, "image/png"],
-    [svgPath, Buffer.from(svg), "application/octet-stream"]
+    [svgPath, Buffer.from(svg), "application/octet-stream"],
+    ...(original ? [[originalPath, Buffer.from(original), "application/octet-stream"]] : [])
   ]) {
     const { error } = await store.upload(path, bytes, { contentType: type, cacheControl: "3600", upsert: false });
     if (error) {
-      if (path === svgPath) await store.remove([pngPath]);
+      if (uploaded.length) await store.remove(uploaded);
       throw new Error("Could not store drawing revision: " + error.message);
     }
+    uploaded.push(path);
   }
   const prior = Array.isArray(previous.revisions) ? previous.revisions : [];
   const revision =
@@ -797,6 +809,7 @@ export async function generateIntakeDrawing(options) {
     model: model.provider,
     parametric_model: model,
     parametric_verification: verification,
+    ...(native && { native_svg_storage_path: originalPath, photo_proportion_audit: model.photo_audit }),
     parameter_edit_id: previous.parameter_edit_id,
     prompt_version: model.version,
     geometry_input_key: drawingGeometryInputKey(item, file),
@@ -820,6 +833,7 @@ export async function generateIntakeDrawing(options) {
         storage_bucket: DRAWING_BUCKET,
         storage_path: pngPath,
         svg_storage_path: svgPath,
+        ...(native && { native_svg_storage_path: originalPath, drawing_method: model.version }),
         created_at: stamp
       }
     ],

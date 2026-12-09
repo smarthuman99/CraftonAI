@@ -14,7 +14,7 @@
     "report:build": "node scripts/build-self-contained-report.mjs",
     "lint": "eslint src/app.jsx src/main.jsx src/components --report-unused-disable-directives --max-warnings 0",
     "test:intake": "node --test server/lib/intake*.test.mjs",
-    "test:drawing": "node --test server/lib/technicalDrawing.test.mjs server/lib/parametricDrawing.test.mjs",
+    "test:drawing": "node --test server/lib/technicalDrawing.test.mjs server/lib/parametricDrawing.test.mjs server/lib/nativeCurveDrawing.test.mjs",
     "test:rfq": "node --test server/lib/rfq*.test.mjs",
     "test:project-editing": "node --test server/lib/clientProjectEditing.test.mjs server/lib/clientProjectEditing.sql.test.mjs",
     "test:rfq-excel": "node --test server/lib/rfqExcel.test.mjs",
