@@ -179,6 +179,7 @@ export async function clientProjectCommand({ supabase, user, body }) {
     const prefix = owner + "/derived/" + job.id + "/technical-drawings/";
     let svgUrl = null,
       nativeSvgUrl = null,
+      sourcePngUrl = null,
       previewUrl = null;
     const route = await drawingRoutes(supabase, [job]);
     if (
@@ -195,6 +196,13 @@ export async function clientProjectCommand({ supabase, user, body }) {
       if (preview.error) throw preview.error;
       previewUrl = preview.data.signedUrl;
       const raw = drawing.native_svg_storage_path;
+      const source = drawing.source_linework_path;
+      if (source?.startsWith(prefix) && /^trace-[a-f0-9-]{36}-source\.png$/.test(source.slice(prefix.length)) &&
+          drawing.revisions?.some(r=>r.source_linework_path===source)) {
+        const signed = await supabase.storage.from("intake-files").createSignedUrl(source,900,{download:true});
+        if (signed.error) throw signed.error;
+        sourcePngUrl = signed.data.signedUrl;
+      }
       if (raw?.startsWith(prefix) && /^[a-zA-Z0-9_-]+-native\.svg$/.test(raw.slice(prefix.length)) && drawing.revisions?.some(r=>r.native_svg_storage_path===raw)) {
         const signed = await supabase.storage.from("intake-files").createSignedUrl(raw, 900, {download:true});
         nativeSvgUrl = signed.data?.signedUrl || null;
@@ -208,6 +216,7 @@ export async function clientProjectCommand({ supabase, user, body }) {
       requiresReview: workspace.requiresReview,
       svgUrl,
       nativeSvgUrl,
+      sourcePngUrl,
       previewUrl,
       revision: drawing.current_revision || null,
       readOnly:

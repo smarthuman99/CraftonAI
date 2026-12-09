@@ -1,5 +1,5 @@
 import { drawingAnnotations, projectedBox, renderAnnotations } from "./drawingAnnotations.mjs";
-import { nativeCurveVersion, refreshNativeAudit } from "./nativeCurveDimensions.mjs";
+import { usesCurveLayout, refreshNativeAudit } from "./nativeCurveDimensions.mjs";
 
 const views = ["front", "side", "plan"];
 export const axes = ["width", "depth", "height"];
@@ -234,7 +234,7 @@ export function editDrawingParameters(model, changes, by, at) {
     parameters[i] = { ...p, value: num(scalar(p.formula, values, new Set())), source: "derived" };
   }
   const next = { ...model, parameters };
-  if (next.version === nativeCurveVersion) {
+  if (usesCurveLayout(next)) {
     refreshNativeAudit(next);
   } else evaluate(next);
   return next;

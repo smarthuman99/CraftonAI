@@ -158,6 +158,11 @@ export default function DrawingParameters({
                   {t("下载尺寸 SVG", "Download dimensioned SVG")}
                 </a>
               )}
+              {data.sourcePngUrl && (
+                <a className="client-project-tool" href={data.sourcePngUrl} download>
+                  {t("下载 Gemini 原始 PNG 线稿", "Download original Gemini PNG linework")}
+                </a>
+              )}
               {data.nativeSvgUrl && (
                 <a className="client-project-tool" href={data.nativeSvgUrl} download>
                   {t("下载 Gemini 原生 SVG", "Download original Gemini SVG")}

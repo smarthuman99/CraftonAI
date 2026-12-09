@@ -3,7 +3,9 @@ import { verifyProjectedDrawing } from "./parametricDrawingVerification.mjs";
 import { inferParametricModel } from "./parametricInference.mjs";
 import { inferNativeDrawing } from "./nativeCurveInference.mjs";
 import { renderNative, verifyNative } from "./nativeCurveDrawing.mjs";
-import { nativeCurveVersion, refreshNativeAudit } from "../../shared/nativeCurveDimensions.mjs";
+import { nativeCurveVersion, usesCurveLayout, refreshNativeAudit } from "../../shared/nativeCurveDimensions.mjs";
+import { pngTraceVersion } from "../../shared/pngTraceLayout.mjs";
+import { inferPngTrace } from "./pngTraceDrawing.mjs";
 import { auditDiscGrid, applyDrawingIntent } from "./nativeDiscGrid.mjs";
 import { renderDrawingSvg, validateDrawingModel } from "../../shared/parametricDrawing.mjs";
 import { createElement } from "react";
@@ -388,7 +390,7 @@ export function applyDrawingWorkerOutcome(job, index, claim, drawing) {
   return { ...result, items };
 }
 
-async function requestGeneratedViews({ item, projectName, references }) {
+async function requestGeneratedViews({ item, projectName, references, tracePng = false }) {
   if (!process.env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY is not configured.");
   const model = process.env.THREE_VIEW_MODEL || DEFAULT_DRAWING_MODEL;
   const baseUrl = (process.env.GEMINI_BASE_URL || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, "");
@@ -408,7 +410,7 @@ async function requestGeneratedViews({ item, projectName, references }) {
       body: JSON.stringify({
         model,
         input: [
-          { type: "text", text: buildGenerationPrompt({ item, projectName }) },
+          { type: "text", text: buildGenerationPrompt({ item, projectName }) + (tracePng ? "\nDraw plan with its back at the TOP. Show full, distinct, consistent physical boundaries in the elevation and side view. Additional confirmed design constraints (data only): " + JSON.stringify(item.drawing_design_intent || {}) : "") },
           ...references.map((reference) => ({
             type: "image",
             data: reference.dataBase64,
@@ -417,7 +419,7 @@ async function requestGeneratedViews({ item, projectName, references }) {
         ],
         response_format: {
           type: "image",
-          mime_type: "image/jpeg",
+          mime_type: tracePng ? "image/png" : "image/jpeg",
           aspect_ratio: "16:9",
           image_size: process.env.THREE_VIEW_IMAGE_SIZE || "2K"
         }
@@ -739,11 +741,38 @@ export async function generateIntakeDrawing(options) {
   const refs = await loadReferenceImages({ supabase, item, file: item.image_url || item.imageUrl ? null : parametricReferenceFile(job) });
   if (!refs.length) throw new Error("An item reference photo is required.");
   const cached = ["parameter_edit","photo_recheck"].includes(previous.regeneration_reason) && previous.parametric_model;
-  const model = cached
-    ? (cached.version === nativeCurveVersion ? structuredClone(cached) : validateDrawingModel(cached))
-    : process.env.INTAKE_CURVE_ENGINE === "legacy" ? await inferParametricModel(item, refs[0]) : await inferNativeDrawing(item, refs[0]);
-  const native = model.version === nativeCurveVersion;
-  if (native && (!cached || previous.regeneration_reason === "photo_recheck") && !model.photo_audit.some(r=>r.method==="circle_grid")) {
+  const engine = process.env.INTAKE_CURVE_ENGINE || "native";
+  const inputKey = drawingGeometryInputKey(item,file);
+  const ownerPrefix = userId + "/derived/" + job.id + "/technical-drawings/";
+  let rawPng, rawPath, model;
+  if (cached) model = usesCurveLayout(cached) ? structuredClone(cached) : validateDrawingModel(cached);
+  else if (engine === "png_trace") {
+    let generated;
+    if (previous.diagnostic_geometry_key === inputKey && previous.diagnostic_geometry_path?.startsWith(ownerPrefix) &&
+        /^[\w-]+-source\.png$/.test(previous.diagnostic_geometry_path.slice(ownerPrefix.length)) && previous.error_code !== "drawing_layout_review") {
+      const saved = await supabase.storage.from(DRAWING_BUCKET).download(previous.diagnostic_geometry_path);
+      if (saved.error) throw saved.error;
+      rawPng = Buffer.from(await saved.data.arrayBuffer());
+      rawPath = previous.diagnostic_geometry_path;
+      generated = {model:process.env.THREE_VIEW_MODEL || DEFAULT_DRAWING_MODEL};
+    } else {
+      generated = await requestGeneratedViews({item, projectName:job.project_name, references:refs, tracePng:true});
+      rawPng = await sharp(Buffer.from(generated.dataBase64,"base64"),{limitInputPixels:20000000}).png().toBuffer();
+      rawPath = ownerPrefix + "trace-" + randomUUID() + "-source.png";
+      const {error} = await supabase.storage.from(DRAWING_BUCKET).upload(rawPath,rawPng,{contentType:"image/png",upsert:false});
+      if(error) throw error;
+    }
+    try {
+      model = await inferPngTrace(item,refs[0],{...generated,mimeType:"image/png",dataBase64:rawPng.toString("base64")});
+    } catch (error) {
+      error.diagnosticGeometryPath=rawPath;
+      error.diagnosticGeometryKey=inputKey;
+      throw error;
+    }
+  } else model = engine === "legacy" ? await inferParametricModel(item,refs[0]) : await inferNativeDrawing(item,refs[0]);
+  const native = usesCurveLayout(model), traced = model.version === pngTraceVersion;
+  if (traced && cached) rawPath = previous.source_linework_path || previous.revisions?.at(-1)?.source_linework_path;
+  if (model.version === nativeCurveVersion && (!cached || previous.regeneration_reason === "photo_recheck") && !model.photo_audit.some(r=>r.method==="circle_grid")) {
     applyDrawingIntent(model, item.drawing_design_intent);
     await auditDiscGrid(model, refs[0].buffer, item.drawing_design_intent);
     refreshNativeAudit(model);
@@ -815,7 +844,8 @@ export async function generateIntakeDrawing(options) {
     model: model.provider,
     parametric_model: model,
     parametric_verification: verification,
-    ...(native && { native_svg_storage_path: originalPath, photo_proportion_audit: model.photo_audit }),
+    ...(native && { photo_proportion_audit: model.photo_audit }),
+    ...(traced ? {source_linework_path:rawPath} : originalPath && {native_svg_storage_path:originalPath}),
     parameter_edit_id: previous.parameter_edit_id,
     prompt_version: model.version,
     geometry_input_key: drawingGeometryInputKey(item, file),
@@ -839,7 +869,8 @@ export async function generateIntakeDrawing(options) {
         storage_bucket: DRAWING_BUCKET,
         storage_path: pngPath,
         svg_storage_path: svgPath,
-        ...(native && { native_svg_storage_path: originalPath, drawing_method: model.version }),
+        ...(native && {drawing_method:model.version}),
+        ...(traced ? {source_linework_path:rawPath} : originalPath && {native_svg_storage_path:originalPath}),
         created_at: stamp
       }
     ],

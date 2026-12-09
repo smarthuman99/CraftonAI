@@ -116,7 +116,7 @@ export function patchIntakeItemReferenceResult({
     reference_updated_by: actorId,
     revisions: Array.isArray(previousDrawing.revisions) ? previousDrawing.revisions : []
   };
-  for (const key of ["parametric_model", "svg_storage_path", "parameter_edit_id", "diagnostic_geometry_path", "diagnostic_geometry_key"])
+  for (const key of ["parametric_model", "svg_storage_path", "native_svg_storage_path", "source_linework_path", "parameter_edit_id", "diagnostic_geometry_path", "diagnostic_geometry_key"])
     delete nextDrawing[key];
   const nextItem = {
     ...currentItem,

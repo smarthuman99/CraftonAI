@@ -1,4 +1,6 @@
+import { pngTraceLayout, pngTraceVersion } from "./pngTraceLayout.mjs";
 export const nativeCurveVersion = "native-curves-photo-v1";
+export const usesCurveLayout = (model) => [nativeCurveVersion, pngTraceVersion].includes(model?.version);
 export const projectionAxes = { front: ["width", "height"], side: ["depth", "height"], plan: ["width", "depth"] };
 export const boxUnion = (boxes) => [0, 1, 2, 3].map((i) => (i < 2 ? Math.min : Math.max)(...boxes.map((b) => b[i])));
 const invalid = (text) => {
@@ -74,6 +76,7 @@ export function refreshNativeAudit(model) {
   model.limitations = [...model.limitations.filter((s) => !notes.has(s)), ...model.photo_audit.map((r) => r.summary)];
 }
 export function nativeLayout(model) {
+  if (model.version === pngTraceVersion) return pngTraceLayout(model);
   const vals = Object.fromEntries(model.parameters.map((p) => [p.key, p.value]));
   if (Object.values(vals).some((x) => !Number.isFinite(x) || x <= 0 || x > 100000))
     invalid("Dimension outside supported range.");

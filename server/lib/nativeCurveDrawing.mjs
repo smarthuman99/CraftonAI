@@ -29,7 +29,7 @@ export function shapeBounds({ tag, a }) {
   const f = (k) => Number(a[k] || 0);
   if (tag === "path") {
     assert(
-      typeof a.d === "string" && a.d.length <= 50000 && /^[MmZzLlHhVvCcSsQqTtAaEe\d\s.+,-]+$/.test(a.d),
+      typeof a.d === "string" && a.d.length <= 500000 && /^[MmZzLlHhVvCcSsQqTtAaEe\d\s.+,-]+$/.test(a.d),
       "Invalid SVG path"
     );
     return [...new Path2D(a.d).computeTightBounds()];
@@ -154,7 +154,7 @@ export function renderNative(model) {
       h = v.size[1] * scale,
       ox = x + 65 + (pw - 155 - w) / 2,
       oy = y + 48 + (ph - 104 - h) / 2;
-    body += text(x, y, viewLabel[name], 21);
+    body += text(x, y, viewLabel[name] + (model.view_scope === "single_section" ? " · 单段" : model.view_scope === "per_piece" ? " · 单件" : ""), 21);
     body +=
       '<g data-native-view="' + name + '" transform="translate(' + f(ox) + " " + f(oy) + ") scale(" + f(scale) + ')">';
     for (const p of v.parts) {
@@ -175,7 +175,11 @@ export function renderNative(model) {
       },
       { axis: 1, lo: 0, hi: v.size[1], edge: 0, label: (name === "plan" ? "D " : "H ") + v.size[1] }
     ];
-    const extra = model.bindings.filter((b) => b.primary === name);
+    for (const m of v.marks || []) {
+      const p = model.parameters.find(p => p.key === m.key);
+      marks.push({...m,label:p.label+" "+f(p.value)});
+    }
+    const extra = v.marks ? [] : model.bindings.filter((b) => b.primary === name);
     for (const b of extra) {
       const p = v.parts.find((p) => p.id === b.part),
         ax = projectionAxes[name].indexOf(b.axis);
@@ -195,7 +199,7 @@ export function renderNative(model) {
         b = (horizontal ? ox : oy) + m.hi * scale;
       const col = j < 2 ? "#607569" : "#146252";
       const l = horizontal ? [a, pos, b, pos] : [pos, a, pos, b];
-      body += line(...l, col, m.key ? 'data-native-mark="' + xml(m.key) + '"' : "");
+      body += line(...l, col, m.key ? 'data-native-mark="' + xml(m.key) + '" data-mark-view="' + name + '"' : "");
       for (const z of [a, b]) {
         body += horizontal ? line(z - 3, pos + 3, z + 3, pos - 3, col) : line(pos - 3, z + 3, pos + 3, z - 3, col);
       }
@@ -235,6 +239,10 @@ export function renderNative(model) {
       );
   }
   let y = Math.max(910, 540 + rows.length * 31);
+  if (model.scope_note) {
+    body += text(40, y, model.scope_note, 17);
+    y += 28;
+  }
   const levels = model.bindings
     .filter((b) => b.kind === "elevation" && /shelf|countertop|worktop/.test(b.part))
     .map((b) => ({ b, p: layout.front.parts.find((p) => p.id === b.part) }))
@@ -270,6 +278,7 @@ export function verifyNative(svg, model) {
     stack = [],
     seen = new Set(),
     marks = new Set(),
+    viewMarks = new Set(),
     counts = {};
   let checked = 0;
   parser.on("opentag", ({ name, attributes: a }) => {
@@ -298,6 +307,7 @@ export function verifyNative(svg, model) {
       const sc = Math.min(...Object.values(layout).flatMap((v) => [(712 - 155) / v.size[0], (430 - 104) / v.size[1]]));
       assert(Math.abs(Math.hypot(a.x2 - a.x1, a.y2 - a.y1) / sc - val) < 0.12, "Dimension line mismatch: " + key);
       marks.add(key);
+      viewMarks.add(a["data-mark-view"]+"/"+key);
     }
     stack.push(c);
   });
@@ -316,7 +326,8 @@ export function verifyNative(svg, model) {
   });
   parser.write(svg).close();
   assert(
-    Object.keys(projectionAxes).every((v) => counts[v] === layout[v].parts.length) &&
+    Object.keys(projectionAxes).every((v) => counts[v] === layout[v].parts.length &&
+      (layout[v].marks || []).every(m=>viewMarks.has(v+"/"+m.key))) &&
       marks.size === model.bindings.length,
     "Incomplete export"
   );

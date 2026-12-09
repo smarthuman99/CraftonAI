@@ -1,0 +1,80 @@
+name: Intake drawing engine
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Verify a real drawing, activate after verification, or restore the native SVG route
+        type: choice
+        options: [verify, activate_png, restore_native]
+        default: verify
+        required: true
+      job:
+        description: FF&E test job UUID (verification only)
+        type: string
+      item:
+        description: Furniture line number
+        type: string
+        default: "1"
+permissions:
+  contents: read
+concurrency:
+  group: crafton-production
+  cancel-in-progress: false
+jobs:
+  engine:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
+      - name: Check the deployed runtime and select the drawing engine
+        env:
+          VPS_HOST: ${{ secrets.VPS_IP }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          OPERATION: ${{ inputs.operation }}
+          TEST_JOB: ${{ inputs.job }}
+          TEST_ITEM: ${{ inputs.item }}
+        run: |
+          set -euo pipefail
+          case "$OPERATION" in
+            verify|activate_png)
+              [[ "$TEST_JOB" =~ ^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$ ]]
+              [[ "$TEST_ITEM" =~ ^[1-9][0-9]{0,3}$ ]] ;;
+            restore_native) TEST_JOB=unused; TEST_ITEM=1 ;;
+            *) exit 2 ;;
+          esac
+          mkdir -p ~/.ssh
+          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh "$VPS_USER@$VPS_HOST" bash -s -- "$OPERATION" "$TEST_JOB" "$TEST_ITEM" <<'REMOTE'
+          set -euo pipefail
+          op="$1"
+          unit=crafton-technical-drawing-worker.service
+          cd "$(systemctl show "$unit" -p WorkingDirectory --value)"
+          test -f server/.env
+          if [ "$op" != restore_native ]; then
+            node --env-file=server/.env server/scripts/checkPngDrawing.mjs "$2" "$3"
+          fi
+          if [ "$op" != verify ]; then
+            target=native
+            if [ "$op" = activate_png ]; then target=png_trace; fi
+            umask 077
+            prev="$(mktemp server/.engine-before.XXXXXXXX)"
+            next="$(mktemp server/.engine-next.XXXXXXXX)"
+            trap 'rm -f -- "$prev" "$next"' EXIT
+            cp -p server/.env "$prev"
+            cp -p server/.env "$next"
+            sed -i '/^INTAKE_CURVE_ENGINE=/d' "$next"
+            printf '\nINTAKE_CURVE_ENGINE=%s\n' "$target" >> "$next"
+            mv -f -- "$next" server/.env
+            if ! (systemctl restart "$unit" && sleep 4 && systemctl is-active --quiet "$unit"); then
+              mv -f -- "$prev" server/.env
+              systemctl restart "$unit"
+              exit 1
+            fi
+            node --env-file=server/.env --input-type=module -e 'if(process.env.INTAKE_CURVE_ENGINE!==process.argv[1])process.exit(1);console.log("Selected intake drawing engine:",process.argv[1],"intake mode:",process.env.INTAKE_DRAWING_MODE||"auto")' "$target"
+          fi
+          systemctl is-active "$unit" crafton-intake-worker.service
+          curl --fail --silent --output /dev/null http://127.0.0.1:8787/health
+          REMOTE

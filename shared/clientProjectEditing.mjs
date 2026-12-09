@@ -404,10 +404,22 @@ export function buildEditPlan(
       const supplementary = Object.entries({ seatHeight: "SH", seatDepth: "SD", armHeight: "AH" }).filter(([k]) =>
         Number.isFinite(extra[k])
       );
-      const text = [
+      let text = [
         ...supplied.map((p) => ({ width: "W", depth: "D", height: "H" })[p.key] + " " + dim[p.key] + " mm"),
         ...supplementary.map(([k, label]) => label + " " + extra[k] + " mm")
       ].join(" × ");
+      if (updated.view_scope === "single_section" && Number.isInteger(updated.section_count)) {
+        const count = updated.section_count;
+        const totalWidth = Math.round(dim.width * count * 1000) / 1000;
+        text = totalWidth + " x " + dim.depth + " x " + dim.height + " " + count + " sections " +
+          dim.width + " x " + dim.depth + " x " + dim.height;
+        updated.scope_note = "单段 W " + dim.width + " × D " + dim.depth + " × H " + dim.height +
+          " mm · " + count + " 段 · 整组宽 " + totalWidth + " mm";
+        updated.limitations = updated.limitations.filter(s=>s!==model.scope_note).concat(updated.scope_note);
+      }
+      if (updated.view_scope === "per_piece" && updated.piece_count) {
+        text = updated.piece_count + " pieces of " + dim.width + " x " + dim.depth + " x " + dim.height;
+      }
       next.dimension_revision = {
         ...item.dimension_revision,
         previous_text: item.dimensions_text,
@@ -420,6 +432,7 @@ export function buildEditPlan(
         ...supplementary.map(([k]) => [k, extra[k]]),
         ["unit", "mm"]
       ]);
+      if (updated.view_scope === "single_section") next.dimensions.width = Math.round(dim.width * updated.section_count * 1000) / 1000;
       next.dimensions_text = text;
     }
     if (requiresReview) {
