@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import sharp from "sharp";
 import { detectDiscGrid } from "./nativeDiscGrid.mjs";
+import { nativeLayout } from "../../shared/nativeCurveDimensions.mjs";
 import { inferNativeDrawing } from "./nativeCurveInference.mjs";
 import { renderNative, verifyNative, parseNativeSvg } from "./nativeCurveDrawing.mjs";
 import { editDrawingParameters } from "../../shared/parametricDrawing.mjs";
@@ -49,4 +50,39 @@ test("independent pixel detection recovers a repeated circle grid and rejects a 
   assert.equal(grid.circles.flat().length, 36);
   assert.ok(Math.abs(grid.horizontal - 40 / 48) < 0.09);
   assert.equal(await detectDiscGrid(await image(""), 9, 4), null);
+});
+test("changing a cabinet panel cannot strand a calibrated disc outside the door", () => {
+  const parts = [
+    { id: "body", bounds: [0, 0, 100, 100] },
+    { id: "door_left", bounds: [0, 0, 100, 80] },
+    { id: "medallion", bounds: [40, 55, 60, 75] }
+  ];
+  const model = {
+    parameters: [
+      ["width", 100],
+      ["depth", 100],
+      ["height", 100],
+      ["door_height", 50],
+      ["diameter", 20],
+      ["dx", 25],
+      ["dy", 25]
+    ].map(([key, value]) => ({ key, value })),
+    views: { front: parts, side: parts, plan: parts },
+    bindings: [{ key: "door_height", part: "door_left", axis: "height", kind: "span" }],
+    disc_grid: {
+      ids: ["medallion"],
+      cols: 1,
+      rows: 1,
+      columns: [{ origin: 0.5, offset: 0, lo: 0, hi: 1 }],
+      centerY: 0.65,
+      top: 0,
+      bottom: 0.8,
+      diameter: "diameter",
+      pitchX: "dx",
+      pitchY: "dy"
+    }
+  };
+  const g = nativeLayout(model);
+  assert.equal(g.front.parts.find((p) => p.id === "medallion").box[3], 50);
+  assert.equal(g.side.parts.find((p) => p.id === "medallion").box[3], 50);
 });

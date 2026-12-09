@@ -262,7 +262,8 @@ export async function auditDiscGrid(model, photo, intent = {}) {
     grid = gridParts(model, layout.front);
   if (!grid && !intent.front_disc_columns) return false;
   const cols = intent.front_disc_columns || grid[0].length,
-    rows = intent.front_disc_rows || grid.length;
+    rows = intent.front_disc_rows || grid?.length;
+  if (!Number.isInteger(cols) || !Number.isInteger(rows)) return false;
   const detected = await detectDiscGrid(photo, cols, rows);
   const record = { method: "circle_grid", key: "circle_grid", status: "review", rows, cols };
   if (!grid || grid.length !== rows || grid[0].length !== cols || !detected) {

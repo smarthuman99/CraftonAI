@@ -141,14 +141,35 @@ export function nativeLayout(model) {
         const col = index % pattern.cols,
           row = Math.floor(index / pattern.cols),
           cell = pattern.columns[col];
+        const front = view === "front" ? placed : views.front.parts;
+        const seed = cell.origin * vals.width,
+          mid = pattern.centerY * vals.height;
+        const carrier = front
+          .filter(
+            (q) =>
+              /door|cabinet_body|carcass|facade|front_panel/i.test(q.id) &&
+              q.original[0] < seed &&
+              q.original[2] > seed &&
+              q.original[1] < mid &&
+              q.original[3] > mid
+          )
+          .sort((a, b) => a.original[2] - a.original[0] - (b.original[2] - b.original[0]))[0];
+        const halfStack = (diameter + (pattern.rows - 1) * py) / 2;
+        const centerY = carrier ? Math.max(carrier.box[1] + halfStack, Math.min(mid, carrier.box[3] - halfStack)) : mid;
         const x = cell.origin * vals.width + cell.offset * px,
-          y = pattern.centerY * vals.height + (row - (pattern.rows - 1) / 2) * py;
+          y = centerY + (row - (pattern.rows - 1) / 2) * py;
         const bounds = [
           cell.lo * vals.width,
           pattern.top * vals.height,
           cell.hi * vals.width,
           pattern.bottom * vals.height
         ];
+        if (carrier) {
+          for (const axis of [0, 1]) {
+            bounds[axis] = Math.max(bounds[axis], carrier.box[axis]);
+            bounds[axis + 2] = Math.min(bounds[axis + 2], carrier.box[axis + 2]);
+          }
+        }
         if (
           x - diameter / 2 < bounds[0] - 0.1 ||
           x + diameter / 2 > bounds[2] + 0.1 ||
