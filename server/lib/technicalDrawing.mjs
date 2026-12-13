@@ -328,8 +328,15 @@ export function buildGenerationPrompt({ item, projectName }) {
   ].join("\n");
 }
 
-function dimensionsBlock(item) {
+function dimensionsBlock(item, checkedHeight) {
   const dimensions = drawingDimensions(item);
+  // Only an explicitly confirmed height checked against the rendered model can fill an FF&E gap.
+  if (dimensions.missing?.includes("height") && !dimensions.issues?.length &&
+      Number.isFinite(checkedHeight) && checkedHeight > 0 &&
+      checkedHeight === item.drawing_design_intent?.overall_height_mm) {
+    dimensions.values = { ...dimensions.values, height: checkedHeight };
+    dimensions.missing = dimensions.missing.filter(key => key !== "height");
+  }
   const lines = Object.keys(dimensions.values).length ? dimensionSummary(dimensions) : [dimensionsText(item)];
   return lines
     .map(
@@ -536,7 +543,7 @@ export function buildTechnicalDrawingSvg({
   <line x1="1450" y1="1030" x2="1450" y2="1260" stroke="#d8d2c8"/>
   <text x="80" y="1068" class="label">PROJECT / 项目</text><text x="80" y="1108" class="value">${svgText(compactText(projectName,27))}</text>
   <text x="540" y="1068" class="label">ITEM / 家具</text><text x="540" y="1108" class="value">${svgText(name)}</text>
-  <text x="1000" y="1068" class="label">DIMENSIONS / 尺寸</text>${dimensionsBlock(item)}
+  <text x="1000" y="1068" class="label">DIMENSIONS / 尺寸</text>${dimensionsBlock(item, vector && generatedImage.checkedHeight)}
   <text x="1470" y="1068" class="label">QUANTITY / 数量</text><text x="1470" y="1108" class="value">${svgText(quantity)}</text>
   <text x="80" y="1188" class="label">PROJECT CODE</text><text x="80" y="1228" class="value">${svgText(projectCode || "PENDING")}</text>
   <text x="540" y="1188" class="label">MATERIAL / FINISH</text><text x="540" y="1228" class="value">${svgText(displayMaterial)}</text>
@@ -742,7 +749,7 @@ export async function generateIntakeDrawing(options) {
   const file = Array.isArray(job.intake_files) ? job.intake_files[0] : job.intake_files;
   const refs = await loadReferenceImages({ supabase, item, file: item.image_url || item.imageUrl ? null : parametricReferenceFile(job) });
   if (!refs.length) throw new Error("An item reference photo is required.");
-  const cached = ["parameter_edit","photo_recheck"].includes(previous.regeneration_reason) && previous.parametric_model;
+  const cached = ["parameter_edit","photo_recheck","layout_refresh"].includes(previous.regeneration_reason) && previous.parametric_model;
   const engine = process.env.INTAKE_CURVE_ENGINE || "native";
   const inputKey = drawingGeometryInputKey(item,file);
   const ownerPrefix = userId + "/derived/" + job.id + "/technical-drawings/";
@@ -811,7 +818,10 @@ export async function generateIntakeDrawing(options) {
     job: drawingJob,
     references: safeRefs,
     itemIndex,
-    generatedImage: { vectorSvg: native ? renderNative(model) : renderDrawingSvg(model, itemName(item)) }
+    generatedImage: {
+      vectorSvg: native ? renderNative(model) : renderDrawingSvg(model, itemName(item)),
+      checkedHeight: design && model.parameters.find(p => p.key === "height")?.value
+    }
   });
   const verification = native ? verifyNative(svg, model) : verifyProjectedDrawing(svg, model);
   if(design)verification.design=design;
@@ -856,7 +866,7 @@ export async function generateIntakeDrawing(options) {
     parametric_verification: verification,
     ...cadPaths,
     ...((native || design) && { photo_proportion_audit: model.photo_audit }),
-    ...(design && { drawing_route: model.routing.mode, drawing_family: model.routing.family }),
+    ...(design && { drawing_route: model.routing.mode, drawing_family: model.routing.family, sheet_layout_version: 2 }),
     ...(traced ? {source_linework_path:rawPath} : originalPath && {native_svg_storage_path:originalPath}),
     parameter_edit_id: previous.parameter_edit_id,
     prompt_version: model.version,

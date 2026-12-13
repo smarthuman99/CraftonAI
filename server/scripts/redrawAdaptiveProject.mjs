@@ -37,18 +37,22 @@ async function run() {
     assert(d.status === "ai_concept" && d.review_status === "reference_only" && !d.formal_storage_path);
     assert(d.revisions.at(-1)?.svg_storage_path === d.svg_storage_path && d.revisions.at(-1)?.revision === d.current_revision);
     assert(d.geometry_input_key === drawingGeometryInputKey(item,file),"Source changed");
-    if (!d.revisions.at(-1)?.drawing_method?.startsWith("adaptive-v1/")) queue.push(i);
+    const adaptive = d.revisions.at(-1)?.drawing_method?.startsWith("adaptive-v1/");
+    const refresh = adaptive && d.drawing_family === "casework" && d.parametric_model?.adaptive &&
+      (d.sheet_layout_version ?? 1) < 2;
+    if (!adaptive || refresh) queue.push({i,refresh});
   }
   const ready = new Map(), failures = [];
   const task = async () => {
     while (queue.length) {
-      const i = queue.shift(), item = result.items[i], old = item.technical_drawing;
+      const {i,refresh} = queue.shift(), item = result.items[i], old = item.technical_drawing;
       try {
         // Reuse only the unannotated image from the same source. Classification and bindings run again.
-        const copy = { ...item, technical_drawing: { ...old, regeneration_reason: "adaptive_redraw",
+        const copy = { ...item, technical_drawing: { ...old, regeneration_reason: refresh ? "layout_refresh" : "adaptive_redraw",
           diagnostic_geometry_key: old.geometry_input_key, diagnostic_geometry_path: old.source_linework_path } };
         const next = await generateIntakeDrawing({supabase:db,job,result,item:copy,itemIndex:i,userId});
         assert(next.parametric_verification?.views === 3 && next.parametric_model?.adaptive);
+        if (refresh) assert.deepEqual(next.parametric_model,old.parametric_model);
         assert(next.svg_storage_path !== old.svg_storage_path && next.geometry_input_key === old.geometry_input_key);
         assert(next.revisions.length === old.revisions.length+1 && !old.revisions.some(r=>r.revision===next.current_revision));
         assert(digest(next.revisions.slice(0,-1)) === digest(old.revisions));

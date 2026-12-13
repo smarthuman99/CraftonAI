@@ -10,6 +10,8 @@ import { verifyProjectedDrawing } from "./parametricDrawingVerification.mjs";
 import { renderNative, verifyNative } from "./nativeCurveDrawing.mjs";
 import { makeTraceModel } from "./pngTraceDrawing.mjs";
 import { exportDrawingCad } from "./drawingCad.mjs";
+import { buildTechnicalDrawingSvg } from "./technicalDrawing.mjs";
+import { drawingAnnotations } from "../../shared/drawingAnnotations.mjs";
 
 const obs = {
   parts: [{ id: "body", label: "主体" }],
@@ -58,6 +60,18 @@ function cabinet() {
   );
 }
 const edit = (m, c) => editDrawingParameters(m, c, "test", "now");
+test("title block uses checked design height only and the inset leader exits to the right", () => {
+  const m = cabinet(), vectorSvg = renderDrawingSvg(m);
+  const sheet = (item,checkedHeight) => buildTechnicalDrawingSvg({item,generatedImage:{vectorSvg,checkedHeight}});
+  const approved = sheet(raw, 1500);
+  assert.match(approved, /W 1501 x D 600 x H 1500 mm/);
+  assert.doesNotMatch(approved, /H TO CONFIRM/);
+  assert.match(sheet(raw, 1499), /H TO CONFIRM/);
+  assert.match(sheet({dimensions_text:"1300 x 650 x"}, 750), /H TO CONFIRM/);
+  const inset = drawingAnnotations(m,drawingGeometry(m)).find(d=>d.parameter?.key==="plinth_inset");
+  assert.equal(inset.b[0],1501);
+  assert.ok(inset.a[0]>1400 && inset.b[1]<1500);
+});
 test("photo family dispatch is bounded and conflicting data never selects a model", () => {
   assert.equal(routeFurniture(obs).mode, "hybrid");
   assert.equal(routeFurniture({ ...obs, family: "upholstery", counts: {} }).mode, "trace");

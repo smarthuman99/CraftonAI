@@ -179,8 +179,11 @@ export function drawingAnnotations(model, { instances, D, H, gaps }) {
     ) {
       feature("door_gap", 95, "front", { a: [fx + fw, fy], b: [fx + fw + parameters.get("door_gap").value, fy] });
     }
-    if (model.adaptive && part.id === "plinth")
-      feature("plinth_inset", 80, "front", { a: [0, fy + fh], b: [fx, fy + fh] });
+    if (model.adaptive && part.id === "plinth") {
+      // Measure at the right return, keeping the leader off the overall width label below the cabinet.
+      const insetY = fy + fh / 2;
+      feature("plinth_inset", 80, "front", { a: [fx + fw, insetY], b: [fx + fw + fx, insetY] });
+    }
     if (model.adaptive && part.id === "leg" && !parameters.has("sphere_diameter"))
       feature("leg_inset", 80, "front", {
         a: [fx + fw, fy],
