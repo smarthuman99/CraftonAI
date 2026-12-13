@@ -12,7 +12,7 @@ const finite = (v) => typeof v === "number" && Number.isFinite(v);
 const xml = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[c]);
 const num = (v) => Number(v.toFixed(3));
-const kinds = new Set(["box", "cylinder", "ellipsoid", "front_disc", "arch", "profile"]);
+const kinds = new Set(["box", "cylinder", "ellipsoid", "front_disc", "arch", "profile", "taper"]);
 function scalar(expr, values, used, level = 0) {
   if (finite(expr)) return expr;
   if (typeof expr === "string" && Object.hasOwn(values, expr)) {
@@ -85,6 +85,14 @@ function evaluate(model) {
     ids.add(part.id);
     const origin = triple(part.origin, r),
       size = triple(part.size, r);
+    if (model.adaptive && part.fitArch) {
+      const rise = Math.max(0, origin[2] + size[2] - (H - values.outer_radius)),
+        radius = values.inner_radius;
+      if (rise >= radius) invalid("Shelf intersects the frame cap.");
+      const offset = radius - Math.sqrt(radius * radius - rise * rise);
+      origin[0] += offset;
+      size[0] -= 2 * offset;
+    }
     if (size.some((v) => v <= 0)) invalid("Part dimensions must be positive: " + part.id);
     if (
       (part.kind === "cylinder" && Math.abs(size[0] - size[1]) > 0.05) ||
@@ -133,9 +141,26 @@ function evaluate(model) {
     if (instances.length + offsets.length > 500) invalid("Drawing contains too many parts.");
     for (const offset of offsets) {
       const pos = origin.map((v, i) => v + offset[i]);
+      // Each panel retains its original group centre. Changing pitch must not move hinges or door seams.
+      if (model.adaptive && part.panelGroups && part.kind === "front_disc") {
+        const col = Math.round(offset[0] / values.pitch_x);
+        let first = 0;
+        for (const count of part.panelGroups) {
+          if (col < first + count) {
+            pos[0] += (first + (count - values.disc_columns) / 2) * (part.initialPitch - values.pitch_x);
+            break;
+          }
+          first += count;
+        }
+      }
       if (pos.some((v, i) => v < -0.05 || v + size[i] > [W, D, H][i] + 0.05))
         invalid("Part is outside the overall dimensions: " + part.id);
-      instances.push({ part, pos, size, arch });
+      const rib = part.rib ? r(part.rib) : null;
+      if (rib !== null && (rib <= 0 || size[2] / rib > 200 || rib >= size[2])) invalid("Invalid rib spacing.");
+      const narrow = part.kind === "taper" ? r(part.narrow) : undefined;
+      if (narrow !== undefined && (narrow <= 0 || narrow >= size[0] || size[0] !== size[1]))
+        invalid("Invalid taper dimensions.");
+      instances.push({ part, pos, size, arch, rib, narrow });
     }
   }
   for (const k of Object.keys(values)) if (!axes.includes(k) && !used.has(k)) invalid("Unbound dimension: " + k);
@@ -162,6 +187,33 @@ function evaluate(model) {
     )
       invalid("Shelf clearance conflict: " + pair.from + " / " + pair.to);
     gaps.push({ ...pair, value: num(Math.max(0, distance)) });
+  }
+  if (model.adaptive) {
+    const p = values;
+    if (
+      p.pitch_x &&
+      (p.pitch_x < p.disc_diameter + (p.door_gap || 0) ||
+        p.pitch_z < p.disc_diameter ||
+        (p.disc_rows - 1) * p.pitch_z + p.disc_diameter > p.door_height + 0.01)
+    )
+      invalid("Decorations overlap or cross a panel boundary.");
+    if (p.shelf_depth > p.frame_depth) invalid("Shelf depth exceeds upper frame.");
+    if (p.upper_height && instances.some((n) => n.part.role === "shelf" && n.pos[2] + n.size[2] > H - p.stile))
+      invalid("Shelf intersects the frame cap.");
+    if (p.leg_width && 2 * ((p.sphere_diameter || p.leg_width) + p.leg_inset) >= Math.min(W, D))
+      invalid("Leg layout conflict.");
+    if (p.outer_radius && p.inner_radius && Math.abs(p.outer_radius - p.inner_radius - p.stile) > 0.01)
+      invalid("Invalid concentric frame.");
+    if (model.inkDetail && p.shelf_1_height - p.shelf_thickness - p.countertop_height < model.inkDetail.height)
+      invalid("Accessory clearance conflict.");
+    const panels = instances.filter((x) => x.part.id.startsWith("door_"));
+    for (const n of instances.filter((o) => o.part.kind === "front_disc")) {
+      if (
+        panels.length &&
+        !panels.some((q) => n.pos[0] >= q.pos[0] - 0.05 && n.pos[0] + n.size[0] <= q.pos[0] + q.size[0] + 0.05)
+      )
+        invalid("Disc overlaps door seam.");
+    }
   }
   return { instances, W, D, H, gaps };
 }
@@ -224,6 +276,8 @@ export function editDrawingParameters(model, changes, by, at) {
     invalid("Choose a dimension to change.");
   const known = new Set(model.parameters.map((p) => p.key));
   if (Object.keys(changes).some((k) => !known.has(k))) invalid("Unknown drawing dimension.");
+  if (model.parameters.some((p) => p.locked && Object.hasOwn(changes, p.key)))
+    invalid("Confirmed dimensions must be revised at the source.");
   const parameters = model.parameters.map((p) =>
     Object.hasOwn(changes, p.key) ? { ...p, value: changes[p.key], source: "edited", edited_by: by, edited_at: at } : p
   );
@@ -232,11 +286,34 @@ export function editDrawingParameters(model, changes, by, at) {
     if (Object.hasOwn(changes, p.key)) invalid("This dimension follows " + p.formula.slice(1).join(" − ") + ".");
     const i = parameters.indexOf(p);
     parameters[i] = { ...p, value: num(scalar(p.formula, values, new Set())), source: "derived" };
+    values[p.key] = parameters[i].value;
   }
   const next = { ...model, parameters };
   if (usesCurveLayout(next)) {
     refreshNativeAudit(next);
-  } else evaluate(next);
+    if (next.trace_baseline) {
+      const warning = "软包或未分类轮廓改尺幅度较大，请复核曲线及相邻部件";
+      next.limitations = next.limitations.filter((s) => s !== warning);
+      if (parameters.some((p) => Math.abs(p.value - next.trace_baseline[p.key]) > next.trace_baseline[p.key] * 0.2))
+        next.limitations.push(warning);
+    }
+  } else {
+    evaluate(next);
+    if (next.adaptive && values.pitch_x) {
+      const audit = next.photo_audit?.find((a) => a.method === "circle_grid");
+      const note = "圆饰比例与原照有差异，优先保证外形尺寸、圆形和门扇边界";
+      if (audit) {
+        next.limitations = next.limitations.filter((s) => s !== note);
+        if (
+          Math.abs(values.disc_diameter / values.pitch_x - audit.photo_horizontal) > 0.06 ||
+          Math.abs(values.disc_diameter / values.pitch_z - audit.photo_vertical) > 0.06
+        )
+          next.limitations.unshift(note);
+        if (Object.hasOwn(changes, "pitch_x") || Object.hasOwn(changes, "pitch_z"))
+          next.limitations = [...new Set([...next.limitations, "圆饰以各门扇原有中心为基准，跨门处及上下边距需复核"])];
+      }
+    }
+  }
   return next;
 }
 export const validateDrawingModel = (model) => {
@@ -253,13 +330,26 @@ function projection(node, view, H, D, hidden = false) {
   const [left, top, b, hg] = projectedBox(node, view, H, D);
   const ellipse =
     part.kind === "ellipsoid" ||
-    (part.kind === "cylinder" && view === "plan") ||
+    (["cylinder", "taper"].includes(part.kind) && view === "plan") ||
     (part.kind === "front_disc" && view === "front");
   let shape;
   if (ellipse)
     shape =
       '<ellipse cx="' + num(b / 2) + '" cy="' + num(hg / 2) + '" rx="' + num(b / 2) + '" ry="' + num(hg / 2) + '"/>';
-  else if (part.kind === "arch" && view === "front") {
+  else if (part.kind === "taper") {
+    const inset = (b - node.narrow) / 2;
+    shape =
+      '<polygon points="' +
+      [
+        [0, hg],
+        [inset, 0],
+        [b - inset, 0],
+        [b, hg]
+      ]
+        .map((pair) => pair.map(num).join(","))
+        .join(" ") +
+      '"/>';
+  } else if (part.kind === "arch" && view === "front") {
     const [ro, ri, s, c] = arch;
     shape =
       '<path d="M0 ' +
@@ -330,9 +420,11 @@ export function renderDrawingSvg(model, title = "Furniture") {
   const geometry = evaluate(model),
     { instances, W, D, H } = geometry;
   const annotations = drawingAnnotations(model, geometry);
+  const values = Object.fromEntries(model.parameters.map((p) => [p.key, p.value]));
   const railHeight = (view, min) => Math.max(min, annotations.filter((d) => d.view === view).length * 28 + 30);
   const elevationHeight = Math.max(395, railHeight("side", 320), railHeight("front", 320));
-  const planHeight = railHeight("plan", 220);
+  const commonScale = Math.min(445 / W, 389 / D, 395 / H);
+  const planHeight = Math.max(railHeight("plan", 220), model.adaptive ? Math.ceil(D * commonScale) : 0);
   const lowerY = 161 + elevationHeight + 80;
   const cells = [
     { left: 38, x: 112, y: 161, w: W, h: H, boxW: 455, boxH: 395, railRight: 782, railHeight: elevationHeight },
@@ -346,7 +438,7 @@ export function renderDrawingSvg(model, title = "Furniture") {
   for (const [i, v] of views.entries()) {
     const cell = cells[i],
       { left, x, y, w, h } = cell,
-      s = Math.min(cell.boxW / w, cell.boxH / h);
+      s = model.adaptive ? commonScale : Math.min(cell.boxW / w, cell.boxH / h);
     const rail = x + w * s + 33;
     const sorted = [...instances].sort((a, b) =>
       v === "front" ? b.pos[1] - a.pos[1] : v === "side" ? a.pos[0] - b.pos[0] : a.pos[2] - b.pos[2]
@@ -357,20 +449,69 @@ export function renderDrawingSvg(model, title = "Furniture") {
       plane = [0, 1, 2].filter((i) => i !== depthAxis);
     for (const part of sorted) {
       const obscured =
-        (part.part.role === "shelf" || part.part.id.includes("shelf")) &&
-        sorted.some(
-          (other) =>
-            other !== part &&
-            (other.part.kind === "box" || (other.part.kind === "arch" && v !== "front")) &&
-            (v === "front"
-              ? other.pos[1] < part.pos[1]
-              : other.pos[depthAxis] + other.size[depthAxis] > part.pos[depthAxis] + part.size[depthAxis]) &&
-            plane.every(
-              (i) =>
-                other.pos[i] <= part.pos[i] + 0.01 && other.pos[i] + other.size[i] >= part.pos[i] + part.size[i] - 0.01
-            )
-        );
+        (model.adaptive &&
+          v === "plan" &&
+          ["post", "neck", "collar", "foot", "leg", "feet", "turned_leg", "apron"].includes(part.part.id)) ||
+        ((part.part.role === "shelf" || part.part.id.includes("shelf")) &&
+          sorted.some(
+            (other) =>
+              other !== part &&
+              (other.part.kind === "box" || (other.part.kind === "arch" && v !== "front")) &&
+              (v === "front"
+                ? other.pos[1] < part.pos[1]
+                : other.pos[depthAxis] + other.size[depthAxis] > part.pos[depthAxis] + part.size[depthAxis]) &&
+              plane.every(
+                (i) =>
+                  other.pos[i] <= part.pos[i] + 0.01 &&
+                  other.pos[i] + other.size[i] >= part.pos[i] + part.size[i] - 0.01
+              )
+          ));
       (obscured ? hidden : visible).push(projection(part, v, H, D, obscured));
+      if (model.adaptive) {
+        const [px, py, b, hg] = projectedBox(part, v, H, D);
+        if (part.rib && v !== "plan") {
+          for (let at = part.rib; at < hg; at += part.rib)
+            visible.push(
+              '<path d="M' +
+                num(px) +
+                " " +
+                num(py + at) +
+                "h" +
+                num(b) +
+                '" stroke-width="' +
+                0.62 / s +
+                '" stroke="#708179"/>'
+            );
+        }
+        if (v === "front" && part.part.kind === "front_disc" && model.ringRatio > 0 && model.ringRatio < 1) {
+          visible.push(
+            '<circle cx="' +
+              num(px + b / 2) +
+              '" cy="' +
+              num(py + hg / 2) +
+              '" r="' +
+              num((b * model.ringRatio) / 2) +
+              '" fill="none" stroke-width="' +
+              0.6 / s +
+              '"/>'
+          );
+        }
+      }
+    }
+    if (model.adaptive && model.inkDetail && v === "front") {
+      const q = model.inkDetail;
+      if (!/^[MmZzLlHhVvCcSsQqTtAaEe\d\s.+,-]+$/.test(q.path)) invalid("Invalid accessory outline.");
+      visible.push(
+        '<g data-detail="accessory" transform="translate(' +
+          num(q.left * W) +
+          " " +
+          num(H - values.countertop_height - q.height) +
+          ") scale(" +
+          num(q.scale) +
+          ')" fill="#38463e" fill-rule="evenodd" stroke="none"><path d="' +
+          q.path +
+          '"/></g>'
+      );
     }
     lines.push(
       txt(left, i === 2 ? lowerY + 13 : 100, ["正立面 / FRONT", "右侧面 / RIGHT", "俯视 / PLAN"][i], 21),
@@ -405,7 +546,7 @@ export function renderDrawingSvg(model, title = "Furniture") {
       '" y="' +
       y +
       '" font-size="14">' +
-      xml(String(p.label).slice(0, 17)) +
+      xml(String(p.label).slice(0, 13)) +
       '   <tspan font-weight="600" data-parameter="' +
       p.key +
       '">' +
@@ -413,14 +554,18 @@ export function renderDrawingSvg(model, title = "Furniture") {
       "</tspan>" +
       (p.unit === "mm" ? " mm" : "") +
       "</text>" +
-      txt(x, y + 14, status[p.source] || "待确认", 11)
+      txt(x, y + 14, p.locked && p.source === "edited" ? "项目确认" : status[p.source] || "待确认", 11)
     );
   });
+  const notes = model.adaptive
+    ? [...model.limitations.slice(0, 8), "外观尺寸提案，隐蔽结构及连接由工厂确认。制图单位 mm，三视图同一比例。"]
+    : [];
   const height = Math.ceil(
     Math.max(
       lowerY + 84 + Math.ceil(model.parameters.length / 2) * 35,
       lowerY + 108 + Math.max(planHeight, Math.min(445 / W, 274 / D) * D)
-    )
+    ) +
+      notes.length * 22
   );
   return (
     '<svg xmlns="http://www.w3.org/2000/svg" width="1530" height="' +
@@ -438,6 +583,9 @@ export function renderDrawingSvg(model, title = "Furniture") {
     lines.join("") +
     txt(812, lowerY + 13, "尺寸来源 / DIMENSION REGISTER", 18) +
     schedule.join("") +
+    notes
+      .map((note, index) => txt(38, height - 18 - 22 * (notes.length - index - 1), String(note).slice(0, 85), 15))
+      .join("") +
     "</g></svg>"
   );
 }

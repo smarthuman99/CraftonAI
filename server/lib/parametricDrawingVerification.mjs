@@ -45,6 +45,20 @@ export function verifyProjectedDrawing(svg, model) {
       scope = { ...scope, id: a["data-part"], x: Number(match[1]), y: Number(match[2]) };
     } else if (scope.id) {
       let b;
+      if (
+        model.adaptive &&
+        name === "path" &&
+        model.parts.find((p) => p.id === scope.id)?.kind === "arch" &&
+        scope.view === "front"
+      ) {
+        const arcs = [...a.d.matchAll(/A([\d.]+) ([\d.]+)/g)];
+        const { arch } = drawingGeometry(model).instances.find((n) => n.part.id === scope.id);
+        if (
+          arcs.length !== 4 ||
+          arcs.some((m, i) => Math.abs(Number(m[1]) - arch[i < 2 ? 0 : 1]) > 0.01 || m[1] !== m[2])
+        )
+          throw new Error("Altered arch curvature.");
+      }
       if (name === "ellipse") b = [+a.cx - a.rx, +a.cy - a.ry, +a.cx + Number(a.rx), +a.cy + Number(a.ry)];
       if (name === "rect") b = [0, 0, +a.width, +a.height];
       if (name === "path") b = new Path2D(a.d).computeTightBounds();
@@ -70,6 +84,8 @@ export function verifyProjectedDrawing(svg, model) {
   });
   parser.on("closetag", () => stack.pop());
   parser.write(svg).close();
+  if (model.adaptive && (transforms.size !== 3 || new Set([...transforms.values()].map((m) => m[2])).size !== 1))
+    throw new Error("Inconsistent view scales.");
   if (dimensionLabels.size !== model.parameters.length) throw new Error("Incomplete exported dimension table.");
   for (const p of model.parameters) {
     const expected = (["estimated", "proposed"].includes(p.source) ? "≈ " : "") + Number(p.value.toFixed(3));

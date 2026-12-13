@@ -1,0 +1,114 @@
+name: Adaptive drawing worker
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Test and activate the deployed engine, redraw a verified batch, or restore the PNG route
+        type: choice
+        options: [activate, redraw, restore_png]
+        required: true
+      job:
+        description: Intake job UUID for redraw
+        type: string
+      project:
+        description: Project UUID for redraw
+        type: string
+      baseline:
+        description: Revision digest from the read-only redrawAdaptiveProject script
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: crafton-production
+  cancel-in-progress: false
+jobs:
+  adaptive:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
+      - name: Manage the deployed drawing worker
+        env:
+          HOST: ${{ secrets.VPS_IP }}
+          USERNAME: ${{ secrets.VPS_USER }}
+          OP: ${{ inputs.operation }}
+          JOB: ${{ inputs.job }}
+          PROJECT: ${{ inputs.project }}
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          if [[ "$OP" == redraw ]]; then
+            uuid='^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'
+            [[ "$JOB" =~ $uuid && "$PROJECT" =~ $uuid && "$BASELINE" =~ ^[a-f0-9]{64}$ ]]
+          else
+            [[ "$OP" == activate || "$OP" == restore_png ]]
+            JOB=unused PROJECT=unused BASELINE=unused
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -t ed25519 -H "$HOST" > ~/.ssh/known_hosts 2>/dev/null
+          test "$(ssh-keygen -lf ~/.ssh/known_hosts | awk '{print $2}')" = 'SHA256:YvHFh8T0nbfnvBiHVsSpRRkkWEx2J3JtrlMLmXTrqLs'
+          target="$USERNAME@$HOST"
+          if [[ "$OP" == activate ]]; then
+            python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/tools" uv==0.8.22
+            ssh "$target" 'install -d -m 700 /opt/crafton-geometry'
+            scp "$RUNNER_TEMP/tools/bin/uv" "$target:/opt/crafton-geometry/uv"
+          fi
+          ssh -o ServerAliveInterval=20 "$target" bash -s -- "$OP" "$JOB" "$PROJECT" "$BASELINE" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          unit=crafton-technical-drawing-worker.service
+          cd "$(systemctl show "$unit" -p WorkingDirectory --value)"
+          test -f server/.env
+          health() {
+            systemctl is-active --quiet "$unit" && systemctl is-active --quiet crafton-intake-worker.service &&
+              curl --fail --silent --output /dev/null http://127.0.0.1:8787/health
+          }
+          health
+          if [[ "$1" == redraw ]]; then
+            node --env-file=server/.env server/scripts/redrawAdaptiveProject.mjs "$2" "$3" "$4"
+            health
+            exit 0
+          fi
+          base=/opt/crafton-geometry
+          install -d -m 700 "$base"
+          target=png_trace
+          if [[ "$1" == activate ]]; then
+            test -s server/lib/adaptiveDrawing.mjs
+            export UV_NO_PROGRESS=1 UV_PYTHON_INSTALL_DIR="$base/python"
+            venv="$base/venv-$(sha256sum server/geometry/requirements.txt | cut -c1-12)"
+            if [[ ! -x "$venv/bin/python" ]]; then "$base/uv" venv --python 3.12 "$venv"; fi
+            export DRAWING_PYTHON="$venv/bin/python" DRAWING_CAD_EXPORT=1
+            "$base/uv" pip install --only-binary :all: --python "$DRAWING_PYTHON" -r server/geometry/requirements.txt
+            "$DRAWING_PYTHON" -I -c 'import cv2,numpy,OCP;print("ADAPTIVE OpenCV",cv2.__version__)'
+            node --test server/lib/adaptiveDrawing.test.mjs
+            target=adaptive
+          fi
+          backup=$(mktemp "$base/before-$target.XXXXXXXX")
+          next=$(mktemp server/.drawing-next.XXXXXXXX)
+          cp -p server/.env "$backup"
+          cp -p server/.env "$next"
+          sed -i -E '/^(DRAWING_PYTHON|DRAWING_CAD_EXPORT|INTAKE_CURVE_ENGINE)=/d' "$next"
+          printf '\nINTAKE_CURVE_ENGINE=%s\n' "$target" >> "$next"
+          if [[ "$target" == adaptive ]]; then
+            printf 'DRAWING_PYTHON=%s\nDRAWING_CAD_EXPORT=1\n' "$DRAWING_PYTHON" >> "$next"
+          fi
+          mv -f -- "$next" server/.env
+          check() {
+            systemctl restart "$unit" && sleep 5 && health &&
+              node --env-file=server/.env --input-type=module -e '
+                import {readFileSync} from "node:fs";
+                const [pid,engine]=process.argv.slice(1);
+                const cmd=readFileSync("/proc/"+pid+"/cmdline","utf8");
+                if (!cmd.includes("server/.env") || process.env.INTAKE_CURVE_ENGINE!==engine)process.exit(1);
+                console.log("ADAPTIVE active",engine,"intake",process.env.INTAKE_DRAWING_MODE||"auto","cad",process.env.DRAWING_CAD_EXPORT||"0");
+              ' "$(systemctl show "$unit" -p MainPID --value)" "$target"
+          }
+          if ! check; then
+            cp -p "$backup" server/.env
+            systemctl restart "$unit"
+            exit 1
+          fi
+          REMOTE

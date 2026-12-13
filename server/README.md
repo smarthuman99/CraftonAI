@@ -1,5 +1,7 @@
 # Crafton AI Server
 
+See [adaptive drawing setup and rollback](geometry/README.md) for the optional routing, measurement and CAD worker.
+
 This folder contains the first durable backend worker for the 17-stage manufacturing workflow.
 
 ## Intake Worker

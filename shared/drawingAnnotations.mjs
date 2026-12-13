@@ -98,6 +98,18 @@ export function drawingAnnotations(model, { instances, D, H, gaps }) {
     for (let axis = 0; axis < 3; axis++) {
       const key = part.size[axis],
         view = ["front", "plan", "side"][axis];
+      if (part.fitArch && axis === 0 && Math.abs(parameters.get(key)?.value - w) > 0.01) {
+        result.push({
+          key: "fitted." + part.id,
+          partId,
+          view,
+          ...span(n, view, axis),
+          placement: "leader",
+          kind: "length",
+          parameter: { value: w, label: "拱内层板宽", source: "derived", precision: 1 }
+        });
+        continue;
+      }
       // On front views the rightmost column and on plan the exposed front face are good witnesses.
       feature(key, 30, view, span(n, view, axis === 0 ? 0 : 1, axis !== 0));
     }
@@ -116,7 +128,16 @@ export function drawingAnnotations(model, { instances, D, H, gaps }) {
       feature(part.side, 85, "front", { a: [x + w - stile, H - z - h * 0.3], b: [x + w, H - z - h * 0.3] });
       feature(part.cap, 75, "front", { a: [x + w * 0.6, top], b: [x + w * 0.6, top + cap] });
     }
-    if (part.kind === "front_disc" || part.kind === "cylinder") {
+    if (part.kind === "taper")
+      feature(
+        part.narrow,
+        90,
+        "front",
+        { a: [x + (w - n.narrow) / 2, top], b: [x + (w + n.narrow) / 2, top] },
+        "leader",
+        "diameter"
+      );
+    if (part.kind === "front_disc" || part.kind === "cylinder" || part.kind === "taper") {
       const view = part.kind === "front_disc" ? "front" : "plan",
         [sx, sy, sw, sh] = projectedBox(n, view, H, D);
       const cx = sx + sw / 2,
@@ -141,6 +162,30 @@ export function drawingAnnotations(model, { instances, D, H, gaps }) {
       feature(key, 15, "side", { a: [y, H - z], b: [y, H] }, "datum");
     }
     const [fx, fy, fw, fh] = projectedBox(n, "front", H, D);
+    if (n.rib) feature(part.rib, 90, "front", { a: [fx + fw, fy], b: [fx + fw, fy + n.rib] });
+    if (model.adaptive && part.kind === "front_disc") {
+      const c = [fx + fw / 2, fy + fh / 2];
+      for (const [i, key] of ["pitch_x", "pitch_z"].entries()) {
+        const step = parameters.get(key)?.value;
+        if (!step) continue;
+        feature(key, 95, "front", { a: c, b: i ? [c[0], c[1] + step] : [c[0] - step, c[1]] }, "leader", "pitch");
+      }
+    }
+    if (
+      model.adaptive &&
+      part.id === "door_0" &&
+      parameters.has("door_gap") &&
+      instances.some((t) => t.part.id === "door_1")
+    ) {
+      feature("door_gap", 95, "front", { a: [fx + fw, fy], b: [fx + fw + parameters.get("door_gap").value, fy] });
+    }
+    if (model.adaptive && part.id === "plinth")
+      feature("plinth_inset", 80, "front", { a: [0, fy + fh], b: [fx, fy + fh] });
+    if (model.adaptive && part.id === "leg" && !parameters.has("sphere_diameter"))
+      feature("leg_inset", 80, "front", {
+        a: [fx + fw, fy],
+        b: [Math.max(...instances.map((t) => t.pos[0] + t.size[0])), fy]
+      });
     for (const rep of part.repeat || []) {
       const axis = rep.step.findIndex((s) => s !== 0);
       const dir = ["列", "进深方向", "行"][axis] || "件";
@@ -177,7 +222,7 @@ export function drawingAnnotations(model, { instances, D, H, gaps }) {
 }
 
 export const calloutNumber = (p) =>
-  (["estimated", "proposed"].includes(p.source) ? "≈" : "") + Number(p.value.toFixed(3));
+  (["estimated", "proposed"].includes(p.source) ? "≈" : "") + Number(p.value.toFixed(p.precision ?? 3));
 export function calloutLabel(d) {
   const number = calloutNumber(d.parameter);
   if (d.kind === "count") return d.parameter.value + " " + d.dir;
@@ -359,11 +404,11 @@ export function renderAnnotations(list, layout) {
   let prev = first - 28;
   for (const o of groups) {
     o.row = Math.max(first, o.anchor[1], prev + 28);
-    prev = o.row;
+    prev = o.row + (o.counts?.length ? 15 : 0);
   }
   let next = last + 28;
   for (const o of [...groups].reverse()) {
-    o.row = Math.min(o.row, next - 28);
+    o.row = Math.min(o.row, next - 28 - (o.counts?.length ? 15 : 0));
     next = o.row;
   }
   for (const o of groups) {

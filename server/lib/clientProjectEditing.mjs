@@ -178,6 +178,8 @@ export async function clientProjectCommand({ supabase, user, body }) {
     const owner = job.user_id || job.requested_by || workspace.project.user_id;
     const prefix = owner + "/derived/" + job.id + "/technical-drawings/";
     let svgUrl = null,
+      stepUrl = null,
+      dxfUrl = null,
       nativeSvgUrl = null,
       sourcePngUrl = null,
       previewUrl = null;
@@ -192,6 +194,14 @@ export async function clientProjectCommand({ supabase, user, body }) {
         .createSignedUrl(drawing.svg_storage_path, 900, { download: true });
       if (error) throw error;
       svgUrl = data.signedUrl;
+      for(const ext of ["step","dxf"]){
+        const field=ext+"_storage_path",file=drawing[field];
+        if(!file || file!==drawing.svg_storage_path.replace(/\.svg$/,"."+ext) ||
+           !drawing.revisions?.some(r=>r.svg_storage_path===drawing.svg_storage_path&&r[field]===file))continue;
+        const signed=await supabase.storage.from("intake-files").createSignedUrl(file,900,{download:true});
+        if(ext==="step")stepUrl=signed.data?.signedUrl||null;
+        else dxfUrl=signed.data?.signedUrl||null;
+      }
       const preview = await supabase.storage.from("intake-files").createSignedUrl(drawing.draft_storage_path, 900);
       if (preview.error) throw preview.error;
       previewUrl = preview.data.signedUrl;
@@ -215,6 +225,9 @@ export async function clientProjectCommand({ supabase, user, body }) {
       status: drawing.status || "pending",
       requiresReview: workspace.requiresReview,
       svgUrl,
+      ...(stepUrl&&{stepUrl}),
+      ...(dxfUrl&&{dxfUrl}),
+      ...(drawing.drawing_route&&{drawingRoute:drawing.drawing_route}),
       nativeSvgUrl,
       sourcePngUrl,
       previewUrl,

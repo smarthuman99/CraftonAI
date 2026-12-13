@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import "./drawingParameters.css";
 
+function formatFormula(expr, parameters) {
+  if (!Array.isArray(expr)) return parameters.find((p) => p.key === expr)?.label || String(expr);
+  const [op, a, b] = expr;
+  return "(" + formatFormula(a, parameters) + " " + op + " " + formatFormula(b, parameters) + ")";
+}
+
 export default function DrawingParameters({
   lang,
   projectId,
@@ -99,6 +105,18 @@ export default function DrawingParameters({
               {!!data.parameters.length && (
                 <fieldset disabled={busy || data.readOnly || pending}>
                   <legend>{t("尺寸与依据", "Dimensions and sources")}</legend>
+                  {data.drawingRoute && (
+                    <small>
+                      {
+                        {
+                          solid: t("参数化实体", "Parametric solids"),
+                          hybrid: t("实体与装饰线稿", "Solids and decorative detail"),
+                          trace: t("软包轮廓", "Upholstery contours"),
+                          review: t("轮廓待复核", "Review outline")
+                        }[data.drawingRoute]
+                      }
+                    </small>
+                  )}
                   {data.parameters.map((p) => (
                     <label key={p.key} className="drawing-parameter-field">
                       <span>
@@ -107,7 +125,7 @@ export default function DrawingParameters({
                       <input
                         aria-label={p.label}
                         type="number"
-                        readOnly={!!p.formula}
+                        readOnly={!!p.formula || !!p.locked}
                         min={p.unit === "count" ? 1 : 0.001}
                         max={p.unit === "count" ? 150 : 100000}
                         step={p.unit === "count" ? 1 : "any"}
@@ -115,20 +133,22 @@ export default function DrawingParameters({
                         value={fields[p.key] ?? p.value}
                         onChange={(e) => setFields({ ...fields, [p.key]: e.target.value })}
                       />
-                      {p.formula && (
+                      {p.locked && <small>{t("已锁定，请从规格资料修订", "Locked to the specification")}</small>}
+                      {p.formula && <small>{formatFormula(p.formula, data.parameters)}</small>}
+                      {p.photo_option && (
                         <small>
-                          {p.formula
-                            .slice(1)
-                            .map((k) => data.parameters.find((q) => q.key === k)?.label || k)
-                            .join(" − ")}
+                          {t("按初版圆饰直径和照片比例建议 ", "Photo-based pitch at original diameter ")}
+                          {p.photo_option.pitch} mm · {t("请复核留白", "Check margins")}
                         </small>
                       )}
                       {p.source === "estimated" && p.measurement && (
                         <small>
                           {p.measurement.method === "rectified_plane"
                             ? t("平面透视校正", "Rectified plane")
-                            : t("同面比例估算", "Planar ratio")}{" "}
-                          · {p.measurement.plane} · {[p.measurement.reference_mm].flat().join(" × ")} mm
+                            : t("原照估算", "Photo estimate")}{" "}
+                          · {p.measurement.plane}
+                          {p.measurement.reference_mm &&
+                            " · " + [p.measurement.reference_mm].flat().join(" × ") + " mm"}
                         </small>
                       )}
                     </label>
@@ -152,6 +172,16 @@ export default function DrawingParameters({
                     />
                   </a>
                 </figure>
+              )}
+              {data.stepUrl && (
+                <a className="client-project-tool" href={data.stepUrl} download>
+                  {t("下载参考模型 STEP", "Concept STEP")}
+                </a>
+              )}
+              {data.dxfUrl && (
+                <a className="client-project-tool" href={data.dxfUrl} download>
+                  {t("下载三视图轮廓 DXF", "Projection outlines DXF")}
+                </a>
               )}
               {data.svgUrl && (
                 <a className="client-project-tool" href={data.svgUrl} download>

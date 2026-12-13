@@ -134,27 +134,41 @@ const line = (x, y, u, v, color = "#68786e", extra = "") =>
   extra +
   "/>";
 const viewLabel = { front: "正视图 / FRONT", side: "右侧视图 / RIGHT", plan: "俯视图 / PLAN" };
+function traceSpacing(model, layout) {
+  const count = (axis) =>
+    Math.max(...Object.values(layout).map((v) => v.marks?.filter((m) => m.axis === axis).length || 0));
+  const dx = model.adaptive ? Math.max(0, count(1) * 23 - 48) : 0;
+  const dy = model.adaptive ? Math.max(0, count(0) * 24 - 14) : 0;
+  const scale = Math.min(...Object.values(layout).flatMap((v) => [(557 - dx) / v.size[0], 326 / v.size[1]]));
+  return { dx, dy, scale };
+}
 export function renderNative(model) {
   const layout = nativeLayout(model),
     names = Object.keys(projectionAxes),
     verified = {};
+  const { dx, dy, scale } = traceSpacing(model, layout);
   const positions = [
     [30, 45],
     [790, 45],
-    [30, 480]
+    [30, 480 + dy]
   ];
   const ph = 430,
     pw = 712;
-  const scale = Math.min(...Object.values(layout).flatMap((v) => [(pw - 155) / v.size[0], (ph - 104) / v.size[1]]));
   let body = "";
   for (const [i, name] of names.entries()) {
     const v = layout[name],
       [x, y] = positions[i],
       w = v.size[0] * scale,
       h = v.size[1] * scale,
-      ox = x + 65 + (pw - 155 - w) / 2,
+      ox = x + 65 + (pw - 155 - dx - w) / 2,
       oy = y + 48 + (ph - 104 - h) / 2;
-    body += text(x, y, viewLabel[name] + (model.view_scope === "single_section" ? " · 单段" : model.view_scope === "per_piece" ? " · 单件" : ""), 21);
+    body += text(
+      x,
+      y,
+      viewLabel[name] +
+        (model.view_scope === "single_section" ? " · 单段" : model.view_scope === "per_piece" ? " · 单件" : ""),
+      21
+    );
     body +=
       '<g data-native-view="' + name + '" transform="translate(' + f(ox) + " " + f(oy) + ") scale(" + f(scale) + ')">';
     for (const p of v.parts) {
@@ -176,8 +190,15 @@ export function renderNative(model) {
       { axis: 1, lo: 0, hi: v.size[1], edge: 0, label: (name === "plan" ? "D " : "H ") + v.size[1] }
     ];
     for (const m of v.marks || []) {
-      const p = model.parameters.find(p => p.key === m.key);
-      marks.push({...m,label:p.label+" "+f(p.value)});
+      const p = model.parameters.find((p) => p.key === m.key);
+      marks.push({
+        ...m,
+        label:
+          String(p.label).slice(0, 12) +
+          " " +
+          (model.adaptive && ["proposed", "estimated"].includes(p.source) ? "≈" : "") +
+          f(p.value)
+      });
     }
     const extra = v.marks ? [] : model.bindings.filter((b) => b.primary === name);
     for (const b of extra) {
@@ -194,7 +215,7 @@ export function renderNative(model) {
     verified[name] = v.parts.length;
     for (const [j, m] of marks.entries()) {
       const horizontal = m.axis === 0;
-      const pos = horizontal ? (j < 2 ? oy - 12 : oy + h + 14 + 22 * nh++) : j < 2 ? ox - 12 : ox + w + 11 + 16 * nv++;
+      const pos = horizontal ? (j < 2 ? oy - 12 : oy + h + 21 + 23 * nh++) : j < 2 ? ox - 12 : ox + w + 20 + 22 * nv++;
       const a = (horizontal ? ox : oy) + m.lo * scale,
         b = (horizontal ? ox : oy) + m.hi * scale;
       const col = j < 2 ? "#607569" : "#146252";
@@ -210,27 +231,52 @@ export function renderNative(model) {
             ? line(z, edge, z, pos, col, 'stroke-dasharray="3 4" opacity=".4"')
             : line(edge, z, pos, z, col, 'stroke-dasharray="3 4" opacity=".4"');
       }
-      if (horizontal) body += text((a + b) / 2 - 20, pos - 4, m.label, 15, col);
+      const center = (a + b) / 2,
+        pad = Math.min(120, m.label.length * 6);
+      const labelCenter = horizontal
+        ? Math.max(x + pad, Math.min(x + pw - pad, center))
+        : Math.max(y + 24 + pad, Math.min(y + ph - pad, center));
+      const keyAttr = m.key
+        ? ' data-inline-key="' + xml(m.key) + '" data-inline-view="' + name + '"'
+        : ' data-envelope="' + projectionAxes[name][m.axis] + '" data-envelope-view="' + name + '"';
+      if (horizontal)
+        body +=
+          '<text x="' +
+          f(labelCenter) +
+          '" y="' +
+          f(pos - 4) +
+          '" text-anchor="middle" font-size="15" fill="' +
+          col +
+          '"' +
+          keyAttr +
+          ">" +
+          xml(m.label) +
+          "</text>";
       else
         body +=
           '<text transform="translate(' +
           f(pos - 4) +
           " " +
-          f((a + b) / 2) +
+          f(labelCenter) +
           ') rotate(-90)" text-anchor="middle" font-size="15" fill="' +
           col +
-          '">' +
+          '"' +
+          keyAttr +
+          ">" +
           xml(m.label) +
           "</text>";
     }
   }
-  body += text(790, 480, "尺寸与原照复核 / mm", 22);
+  body += text(790, 480 + dy, "尺寸与原照复核 / mm", 22);
   const rows = model.parameters;
   for (const [i, p] of rows.entries()) {
-    const y = 520 + i * 31;
+    const y = 520 + dy + i * 31;
     body +=
       text(790, y, p.label, 16) +
-      text(1070, y, (p.source === "proposed" ? "≈ " : "") + p.value, 17) +
+      text(1070, y, (["proposed", "estimated"].includes(p.source) ? "≈ " : "") + p.value, 17).replace(
+        "<text ",
+        '<text data-register-key="' + xml(p.key) + '" '
+      ) +
       text(
         1210,
         y,
@@ -238,7 +284,7 @@ export function renderNative(model) {
         15
       );
   }
-  let y = Math.max(910, 540 + rows.length * 31);
+  let y = Math.max(935 + dy * 2, 540 + dy + rows.length * 31);
   if (model.scope_note) {
     body += text(40, y, model.scope_note, 17);
     y += 28;
@@ -262,6 +308,13 @@ export function renderNative(model) {
     body += text(40, y, a.summary, 16);
     y += 25;
   }
+  if (model.adaptive)
+    for (const note of model.limitations.filter(
+      (s) => s !== model.scope_note && !model.photo_audit.some((a) => a.summary === s)
+    )) {
+      body += text(40, y, String(note).slice(0, 83), 16);
+      y += 25;
+    }
   return (
     '<svg xmlns="http://www.w3.org/2000/svg" width="1530" height="' +
     (y + 18) +
@@ -281,6 +334,9 @@ export function verifyNative(svg, model) {
     viewMarks = new Set(),
     counts = {};
   let checked = 0;
+  const register = new Set(),
+    inline = new Set(),
+    envelope = new Set();
   parser.on("opentag", ({ name, attributes: a }) => {
     const c = { ...stack.at(-1) };
     if (a["data-native-view"]) {
@@ -304,15 +360,37 @@ export function verifyNative(svg, model) {
         binding = model.bindings.find((b) => b.key === key);
       assert(binding, "Unexpected dimension line");
       const val = model.parameters.find((p) => p.key === key).value;
-      const sc = Math.min(...Object.values(layout).flatMap((v) => [(712 - 155) / v.size[0], (430 - 104) / v.size[1]]));
+      const sc = traceSpacing(model, layout).scale;
       assert(Math.abs(Math.hypot(a.x2 - a.x1, a.y2 - a.y1) / sc - val) < 0.12, "Dimension line mismatch: " + key);
       marks.add(key);
-      viewMarks.add(a["data-mark-view"]+"/"+key);
+      const id = a["data-mark-view"] + "/" + key;
+      assert(!viewMarks.has(id), "Duplicate dimension line");
+      viewMarks.add(id);
+    }
+    if (name === "text" && (a["data-register-key"] || a["data-inline-key"])) {
+      c.field = { key: a["data-register-key"] || a["data-inline-key"], view: a["data-inline-view"], text: "" };
+    }
+    if (name === "text" && a["data-envelope"]) {
+      c.field = { key: a["data-envelope"], view: a["data-envelope-view"], text: "", overall: true };
     }
     stack.push(c);
   });
-  parser.on("closetag", () => {
+  parser.on("text", (s) => {
+    if (stack.at(-1)?.field) stack.at(-1).field.text += s;
+  });
+  parser.on("closetag", ({ name }) => {
     const c = stack.pop();
+    if (name === "text" && c.field) {
+      const { key, view, text } = c.field;
+      const p = model.parameters.find((p) => p.key === key);
+      const id = view ? view + "/" + key : key,
+        seen = c.field.overall ? envelope : view ? inline : register;
+      assert(
+        p && !seen.has(id) && Number(text.match(/[0-9]+(?:\.[0-9]+)?$/)?.[0]) === f(p.value),
+        "Incorrect dimension text: " + id
+      );
+      seen.add(id);
+    }
     if (!c.group) return;
     const expected = layout[c.view].parts.find((p) => p.id === c.id);
     assert(
@@ -326,9 +404,20 @@ export function verifyNative(svg, model) {
   });
   parser.write(svg).close();
   assert(
-    Object.keys(projectionAxes).every((v) => counts[v] === layout[v].parts.length &&
-      (layout[v].marks || []).every(m=>viewMarks.has(v+"/"+m.key))) &&
-      marks.size === model.bindings.length,
+    Object.entries(projectionAxes).every(([name, axes]) => axes.every((k) => envelope.has(name + "/" + k))),
+    "Missing overall dimension text"
+  );
+  assert(
+    register.size === model.parameters.length &&
+      inline.size === viewMarks.size &&
+      [...viewMarks].every((id) => inline.has(id)),
+    "Missing dimension text"
+  );
+  assert(
+    Object.keys(projectionAxes).every(
+      (v) =>
+        counts[v] === layout[v].parts.length && (layout[v].marks || []).every((m) => viewMarks.has(v + "/" + m.key))
+    ) && marks.size === model.bindings.length,
     "Incomplete export"
   );
   return {

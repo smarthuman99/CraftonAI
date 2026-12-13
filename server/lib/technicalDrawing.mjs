@@ -6,6 +6,8 @@ import { renderNative, verifyNative } from "./nativeCurveDrawing.mjs";
 import { nativeCurveVersion, usesCurveLayout, refreshNativeAudit } from "../../shared/nativeCurveDimensions.mjs";
 import { pngTraceVersion } from "../../shared/pngTraceLayout.mjs";
 import { inferPngTrace } from "./pngTraceDrawing.mjs";
+import { inferAdaptiveDrawing, checkDesign } from "./adaptiveDrawing.mjs";
+import { exportDrawingCad } from "./drawingCad.mjs";
 import { auditDiscGrid, applyDrawingIntent } from "./nativeDiscGrid.mjs";
 import { renderDrawingSvg, validateDrawingModel } from "../../shared/parametricDrawing.mjs";
 import { createElement } from "react";
@@ -532,7 +534,7 @@ export function buildTechnicalDrawingSvg({
   <line x1="520" y1="1030" x2="520" y2="1260" stroke="#d8d2c8"/>
   <line x1="980" y1="1030" x2="980" y2="1260" stroke="#d8d2c8"/>
   <line x1="1450" y1="1030" x2="1450" y2="1260" stroke="#d8d2c8"/>
-  <text x="80" y="1068" class="label">PROJECT / 项目</text><text x="80" y="1108" class="value">${svgText(projectName)}</text>
+  <text x="80" y="1068" class="label">PROJECT / 项目</text><text x="80" y="1108" class="value">${svgText(compactText(projectName,27))}</text>
   <text x="540" y="1068" class="label">ITEM / 家具</text><text x="540" y="1108" class="value">${svgText(name)}</text>
   <text x="1000" y="1068" class="label">DIMENSIONS / 尺寸</text>${dimensionsBlock(item)}
   <text x="1470" y="1068" class="label">QUANTITY / 数量</text><text x="1470" y="1108" class="value">${svgText(quantity)}</text>
@@ -746,7 +748,8 @@ export async function generateIntakeDrawing(options) {
   const ownerPrefix = userId + "/derived/" + job.id + "/technical-drawings/";
   let rawPng, rawPath, model;
   if (cached) model = usesCurveLayout(cached) ? structuredClone(cached) : validateDrawingModel(cached);
-  else if (engine === "png_trace") {
+  else if (engine === "png_trace" || engine === "adaptive") {
+    const linework = async () => {
     let generated;
     if (previous.diagnostic_geometry_key === inputKey && previous.diagnostic_geometry_path?.startsWith(ownerPrefix) &&
         /^[\w-]+-source\.png$/.test(previous.diagnostic_geometry_path.slice(ownerPrefix.length)) && previous.error_code !== "drawing_layout_review") {
@@ -762,15 +765,17 @@ export async function generateIntakeDrawing(options) {
       const {error} = await supabase.storage.from(DRAWING_BUCKET).upload(rawPath,rawPng,{contentType:"image/png",upsert:false});
       if(error) throw error;
     }
+      return {...generated,mimeType:"image/png",dataBase64:rawPng.toString("base64")};
+    };
     try {
-      model = await inferPngTrace(item,refs[0],{...generated,mimeType:"image/png",dataBase64:rawPng.toString("base64")});
+      model = engine==="adaptive" ? await inferAdaptiveDrawing(item,refs[0],linework) : await inferPngTrace(item,refs[0],await linework());
     } catch (error) {
       error.diagnosticGeometryPath=rawPath;
       error.diagnosticGeometryKey=inputKey;
       throw error;
     }
   } else model = engine === "legacy" ? await inferParametricModel(item,refs[0]) : await inferNativeDrawing(item,refs[0]);
-  const native = usesCurveLayout(model), traced = model.version === pngTraceVersion;
+  const native = usesCurveLayout(model), traced = model.version === pngTraceVersion || model.routing?.mode==="hybrid";
   if (traced && cached) rawPath = previous.source_linework_path || previous.revisions?.at(-1)?.source_linework_path;
   if (model.version === nativeCurveVersion && (!cached || previous.regeneration_reason === "photo_recheck") && !model.photo_audit.some(r=>r.method==="circle_grid")) {
     applyDrawingIntent(model, item.drawing_design_intent);
@@ -800,6 +805,7 @@ export async function generateIntakeDrawing(options) {
       ).toString("base64")
     }))
   );
+  const design = model.adaptive ? checkDesign(model,item) : null;
   const svg = buildTechnicalDrawingSvg({
     item,
     job: drawingJob,
@@ -808,6 +814,9 @@ export async function generateIntakeDrawing(options) {
     generatedImage: { vectorSvg: native ? renderNative(model) : renderDrawingSvg(model, itemName(item)) }
   });
   const verification = native ? verifyNative(svg, model) : verifyProjectedDrawing(svg, model);
+  if(design)verification.design=design;
+  const cad = design && model.parts && process.env.DRAWING_CAD_EXPORT==="1" ? await exportDrawingCad(model):null;
+  const cadPaths=cad?{step_storage_path:prefix+".step",dxf_storage_path:prefix+".dxf"}:{};
   const png = await renderTechnicalDrawingPng(svg);
   const store = supabase.storage.from(DRAWING_BUCKET);
   const originalPath = original ? prefix + "-native.svg" : cached && (previous.native_svg_storage_path || previous.revisions?.at(-1)?.native_svg_storage_path);
@@ -815,6 +824,7 @@ export async function generateIntakeDrawing(options) {
   for (const [path, bytes, type] of [
     [pngPath, png, "image/png"],
     [svgPath, Buffer.from(svg), "application/octet-stream"],
+    ...(cad?[[cadPaths.step_storage_path,cad.step,"application/octet-stream"],[cadPaths.dxf_storage_path,cad.dxf,"application/octet-stream"]]:[]),
     ...(original ? [[originalPath, Buffer.from(original), "application/octet-stream"]] : [])
   ]) {
     const { error } = await store.upload(path, bytes, { contentType: type, cacheControl: "3600", upsert: false });
@@ -844,7 +854,9 @@ export async function generateIntakeDrawing(options) {
     model: model.provider,
     parametric_model: model,
     parametric_verification: verification,
-    ...(native && { photo_proportion_audit: model.photo_audit }),
+    ...cadPaths,
+    ...((native || design) && { photo_proportion_audit: model.photo_audit }),
+    ...(design && { drawing_route: model.routing.mode, drawing_family: model.routing.family }),
     ...(traced ? {source_linework_path:rawPath} : originalPath && {native_svg_storage_path:originalPath}),
     parameter_edit_id: previous.parameter_edit_id,
     prompt_version: model.version,
@@ -869,7 +881,8 @@ export async function generateIntakeDrawing(options) {
         storage_bucket: DRAWING_BUCKET,
         storage_path: pngPath,
         svg_storage_path: svgPath,
-        ...(native && {drawing_method:model.version}),
+        ...((native||design) && {drawing_method:model.adaptive?"adaptive-v1/"+model.routing.mode:model.version}),
+        ...cadPaths,
         ...(traced ? {source_linework_path:rawPath} : originalPath && {native_svg_storage_path:originalPath}),
         created_at: stamp
       }
