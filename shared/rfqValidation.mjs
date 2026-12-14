@@ -37,12 +37,13 @@ export function validateRfqDocument(document = {}) {
     ["compliance", "适用合规标准", "Applicable compliance standards"]
   ]) {
     const pending = items.filter((item) => isUnconfirmed(item[key])).map((item) => item.itemNo);
+    const all = pending.length === items.length;
     if (pending.length)
       add(
         `items.${key}`,
         "medium",
-        `${cn}待确认：${pending.join("、")}。`,
-        `${en} requires confirmation: ${pending.join(", ")}.`
+        all ? `请确认所有品项的${cn}。` : `请确认以下品项的${cn}，${pending.join("、")}。`,
+        all ? `Confirm ${en.toLowerCase()} for all items.` : `Confirm ${en.toLowerCase()} for ${pending.join(", ")}.`
       );
   }
   for (const row of document.commercialRequirements || []) {
@@ -50,14 +51,14 @@ export function validateRfqDocument(document = {}) {
     if (/Delivery destination|交货目的地/i.test(label) && isUnconfirmed(row.value))
       add("project.destination", "high", "交货目的地待确认。", "Delivery destination requires confirmation.");
     if (
-      /Target delivery|目标交货期/i.test(label) &&
+      /Target delivery|目标交货期|Preferred (arrival|installation)|客户期望(到货|安装)/i.test(label) &&
       (isUnconfirmed(row.value) || !/\b(?:19|20)\d{2}\b/.test(row.value))
     )
       add(
         "project.deliveryDate",
         "medium",
-        "目标交货期缺少完整日期／年份，请确认。",
-        "Confirm the complete target delivery date, including year."
+        "客户期望日期待确认，请工厂提供可行的生产及出厂时间。",
+        "Customer timing is open. Please propose a production and dispatch schedule."
       );
     if (/Packing requirement|包装要求/i.test(label) && /confirm|待确认/i.test(row.value || ""))
       add("project.packaging", "medium", "包装细节待确认。", "Packing details require confirmation.");

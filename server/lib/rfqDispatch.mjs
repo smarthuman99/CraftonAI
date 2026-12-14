@@ -1,3 +1,6 @@
+import { buildPrintableRfqHtml } from "../../shared/rfqPrint.mjs";
+import { isUnconfirmed } from "../../shared/rfqValidation.mjs";
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -33,18 +36,21 @@ export function getRfqDispatchStatus() {
 export function buildRfqResponseCsv({ rfqCode, document = {} }) {
   const header = [
     "RFQ code",
-    "Item no.",
+    "Item no. / 行号及客户型号",
     "Item / 品项",
     "Quantity / 数量",
     "Unit / 单位",
-    "Dimensions / 尺寸",
+    "Dimensions & tolerance / 尺寸及公差",
     "Material / 材质",
     "Finish / hardware / 饰面五金",
     "Compliance / 合规",
+    "Fabric code / 面料编号",
+    "Location / 使用位置",
+    "Specification notes / 规格说明",
     "Supplier unit price / 供应商单价",
     "Supplier total / 供应商总价",
     "MOQ",
-    "Lead time days / 交期天数",
+    "Lead time days / 生产天数",
     "Material confirmed / 材质确认",
     "Deviation / 偏差说明"
   ];
@@ -58,6 +64,9 @@ export function buildRfqResponseCsv({ rfqCode, document = {} }) {
     [item.materialEn, item.materialCn].filter(Boolean).join(" / "),
     [item.finishColor, item.hardware].filter(Boolean).join(" / "),
     item.compliance,
+    item.fabricCode,
+    isUnconfirmed(item.usage) ? "" : item.usage,
+    item.supplierNotes,
     "",
     "",
     "",
@@ -147,24 +156,12 @@ export async function dispatchRfqEmails({
 }
 
 export function renderSupplierRfqAttachment({ rfqCode, document }) {
-  const responseHead = (document.supplierResponseFields || [])
-    .map((field) => `<th>${escapeHtml(field.labelEn)}<br>${escapeHtml(field.labelCn)}</th>`)
-    .join("");
-  const rows = (document.items || [])
-    .map(
-      (item) => `<tr>
-        <td>${escapeHtml(item.itemNo)}</td>
-        <td><strong>${escapeHtml(item.nameEn)}</strong><br>${escapeHtml(item.nameCn)}</td>
-        <td>${escapeHtml(item.quantity)} ${escapeHtml(item.unit)}</td>
-        <td>${escapeHtml(item.dimensions)}<br>${escapeHtml(item.tolerance)}</td>
-        <td>${escapeHtml(item.materialEn)}<br>${escapeHtml(item.materialCn)}</td>
-        <td>${escapeHtml(item.finishColor)}<br>${escapeHtml(item.hardware)}</td>
-        <td>${escapeHtml(item.compliance)}</td>
-        ${responseHead ? (document.supplierResponseFields || []).map(() => "<td>&nbsp;</td>").join("") : ""}
-      </tr>`
-    )
-    .join("");
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(rfqCode)}</title><style>@page{size:A4 landscape;margin:10mm}body{font:12px Arial;color:#2f2925}table{width:100%;border-collapse:collapse}th,td{border:1px solid #aaa;padding:6px;vertical-align:top}th{background:#f2eee8}h1{font-size:21px}.meta{display:flex;gap:24px;margin:10px 0}</style></head><body><p>THE CRAFTON · REQUEST FOR QUOTATION</p><h1>${escapeHtml(document.titleEn || "Request for Quotation")}<br><small>${escapeHtml(document.titleCn)}</small></h1><div class="meta"><b>${escapeHtml(rfqCode)}</b></div><p>${escapeHtml(document.introductionEn)}</p><table><thead><tr><th>#</th><th>Item / 品项</th><th>Qty / 数量</th><th>Dimensions / 尺寸</th><th>Material / 材质</th><th>Finish / Hardware</th><th>Compliance</th>${responseHead}</tr></thead><tbody>${rows}</tbody></table><p>Please complete every supplier-response column and return this file before the quotation deadline.</p></body></html>`;
+  return buildPrintableRfqHtml({
+    document,
+    project: document.project || {},
+    batch: { rfq_code: rfqCode },
+    emailAttachment: true
+  });
 }
 
 export function renderRfqEmail({ rfqCode, document, supplier }) {
@@ -200,7 +197,8 @@ export function renderRfqEmail({ rfqCode, document, supplier }) {
       <table style="width:100%;border-collapse:collapse;font-size:12px" border="1" cellpadding="7"><thead><tr><th>#</th><th>Item</th><th>Qty</th><th>Dimensions</th><th>Material</th><th>Finish / Hardware</th><th>Compliance</th></tr></thead><tbody>${rows}</tbody></table>
       <h2 style="font-size:16px">Commercial requirements / 商务要求</h2><ul>${commercial}</ul>
       <h2 style="font-size:16px">Reference attachments / 参考附件</h2><ul>${attachments || "<li>No attachment listed</li>"}</ul>
-      <p>Please reply with unit price, total price, MOQ, sample/tooling cost, production lead time, payment terms, warranty, quotation validity, and every deviation.</p>
+      <p>Return the completed CSV with your quotation. Include production days, earliest dispatch date, payment, validity, warranty, packing, freight, sample and tooling costs. List all exceptions.</p>
+      <p>请逐款填写随附的 CSV 并回传报价。请注明生产天数、最早出厂日期、付款方式、报价有效期、质保、包装、运费、样板费、模具费及所有偏差。</p>
       <p>Regards,<br>Crafton Sourcing Team</p>
     </div></body></html>`;
 }

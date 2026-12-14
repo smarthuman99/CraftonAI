@@ -1,161 +1,279 @@
-import { isImageReference, referencesForItem } from "../../shared/rfqReferences.mjs";
-import { imageAsBase64 } from "./rfqExcel.js";
+import { referencesForItem } from "../../shared/rfqReferences.mjs";
+import {
+  commercialTerms,
+  distinctLines,
+  itemSpecifications,
+  quantitySummary,
+  quotationDue
+} from "../../shared/rfqPresentation.mjs";
+import { prepareRfqReferences } from "./rfqExcel.js";
 
 const FONT_PATH = "/fonts/NotoSansCJKsc-Regular.otf";
-const bilingual = (en, cn) => [en, cn].filter(Boolean).join("\n");
-const text = (value) => String(value ?? "");
-const header = (value) => ({ text: value, fillColor: "#4A3525", color: "#FBF6EC", margin: [6, 7] });
-const section = (value, pageBreak) => ({ text: value, style: "section", ...(pageBreak ? { pageBreak } : {}) });
-const table = (body, widths, headerRows = 0) => ({
+const brown = "#4A3525";
+const paper = "#F4EFE6";
+const header = (value) => ({ text: value, fillColor: brown, color: "#FFFFFF" });
+const label = (value) => ({ text: value, fillColor: paper, color: brown });
+const section = (value, newPage = false) => ({
+  text: value,
+  style: "section",
+  ...(newPage ? { pageBreak: "before" } : {})
+});
+const inline = (...values) => distinctLines(...values).replaceAll("\n", "  /  ");
+const table = (body, widths, headerRows = 0, padding = 5) => ({
   table: { body, widths, headerRows },
   layout: {
     hLineColor: () => "#D7CEBD",
     vLineColor: () => "#D7CEBD",
     hLineWidth: () => 0.5,
     vLineWidth: () => 0.5,
-    paddingLeft: () => 7,
-    paddingRight: () => 7,
-    paddingTop: () => 4,
-    paddingBottom: () => 4
+    paddingLeft: () => 6,
+    paddingRight: () => 6,
+    paddingTop: () => padding,
+    paddingBottom: () => padding
   }
 });
+
+function schedule(items) {
+  const result = table(
+    [
+      ["Line & model / 型号", "Product / 产品", "Dimensions / 尺寸", "Qty / 数量"].map(header),
+      ...items.map((item, index) =>
+        [item.itemNo, inline(item.nameEn, item.nameCn), item.dimensions || "—", `${item.quantity} ${item.unit}`].map(
+          (value, column) => ({
+            text: value,
+            fillColor: index % 2 ? "#FBF8F2" : "#FFFFFF",
+            alignment: column === 3 ? "right" : "left"
+          })
+        )
+      )
+    ],
+    [92, "*", 171, 46],
+    1,
+    5
+  );
+  result.table.dontBreakRows = true;
+  return { ...result, fontSize: 8.6 };
+}
+
+function commercialPage(document) {
+  const terms = commercialTerms(document);
+  const responses = (document.supplierResponseFields || []).filter(
+    (field) => !["unitPrice", "totalPrice", "moq", "leadTime"].includes(field.key)
+  );
+  const intro = distinctLines(document.introductionEn, document.introductionCn);
+  return [
+    section("02    Commercial terms / 整单报价条件", true),
+    ...(intro ? [{ text: intro, margin: [0, 0, 0, 12] }] : []),
+    ...(terms.length
+      ? [
+          table(
+            terms.map((row) => [label(inline(row.labelEn, row.labelCn)), row.value || "—"]),
+            [182, "*"]
+          )
+        ]
+      : []),
+    section("Supplier response / 供应商填写"),
+    table(
+      [
+        ["Company & contact / 公司及联系人", ""],
+        ["Email / 联系邮箱", ""],
+        ["Quote no. / 报价编号", ""],
+        ["Production lead time (days) / 生产天数", ""],
+        ...responses.map((field) => [inline(field.labelEn || field.key, field.labelCn), ""]),
+        ["Delivery terms & place / 交货条款及地点", ""],
+        ["Packing & freight / 包装及运费", ""],
+        ["Goods subtotal / 货品报价小计", ""]
+      ].map(([name, value]) => [label(name), value]),
+      [200, "*"],
+      0,
+      7
+    )
+  ];
+}
+
+function productPage(item, photo, currency) {
+  const spec = itemSpecifications(item);
+  const quote = table(
+    [
+      ["Unit price / 单价", "Amount / 小计", "MOQ / 起订量", "Lead days / 生产天数"].map(header),
+      [{ text: " ", margin: [0, 6] }, "", "", ""],
+      [
+        {
+          text: "Material confirmation, deviations and exclusions / 材质确认、偏差及不含项目",
+          colSpan: 4,
+          fillColor: paper
+        },
+        {},
+        {},
+        {}
+      ],
+      [{ text: " ", margin: [0, 11], colSpan: 4 }, {}, {}, {}]
+    ],
+    ["*", "*", "*", "*"]
+  );
+  quote.table.dontBreakRows = true;
+  return [
+    { text: "03    Product specification / 产品规格", style: "muted", pageBreak: "before", margin: [0, 0, 0, 4] },
+    {
+      columns: [
+        { width: "*", text: item.itemNo, style: "title" },
+        {
+          width: "auto",
+          text: `Qty / 数量     ${item.quantity} ${item.unit}`,
+          fontSize: 13,
+          color: brown,
+          margin: [0, 6, 0, 0]
+        }
+      ]
+    },
+    { text: inline(item.nameEn, item.nameCn), fontSize: 14, margin: [0, 3, 0, 15] },
+    photo
+      ? { image: photo.pdfImageKey, fit: [486, 245], alignment: "center", margin: [0, 0, 0, 15] }
+      : { text: "No linked product image / 未关联产品图片", style: "muted", margin: [0, 0, 0, 16] },
+    table(
+      spec.map(([name, value]) => [label(name), value || "待确认 / To confirm"]),
+      [146, "*"]
+    ),
+    { unbreakable: true, stack: [section(`Supplier quote / 逐款报价     ·     ${currency}`), quote] }
+  ];
+}
 
 export async function buildRfqPdfDefinition({ project, batch, document, form = {}, references = [] }) {
   if (!document?.items?.length) throw new Error("The RFQ has no product rows.");
   const images = {};
-  const prepared = [];
-  for (const reference of references) {
-    if (!isImageReference(reference)) continue;
-    try {
-      if (!reference.url) throw new Error("Missing image URL");
-      const image = await imageAsBase64(reference.url);
-      const key = `reference${prepared.length}`;
-      images[key] = image.base64;
-      prepared.push({ ...reference, pdfImageKey: key });
-    } catch {
-      throw new Error(`参考图片无法嵌入 PDF：${reference.name}。请重试。 / Cannot embed reference image.`);
-    }
-  }
+  const prepared = await prepareRfqReferences(document.items, references);
+  const photos = prepared.filter((ref) => ref.image);
+  photos.forEach((ref, index) => {
+    ref.pdfImageKey = "reference" + index;
+    images[ref.pdfImageKey] = ref.image.base64;
+  });
   const code = batch.rfq_code;
   const version = batch.payload?.version || 1;
+  const currency = form.currency || batch.currency || "USD";
+  const name = document.project?.projectName || project.projectName || project.orderId;
+  const client = document.project?.clientName || project.clientCompany || project.clientName;
   const content = [
-    { text: "THE CRAFTON", style: "brand" },
-    { text: bilingual(document.titleEn || "Request for quotation", document.titleCn), style: "title" },
     {
-      text: `${code}  ·  v${version}  ·  ${batch.status === "draft" ? "DRAFT / 草稿" : "SUPPLIER RFQ / 供应商询价"}`,
-      style: "muted",
-      margin: [0, 4, 0, 18]
+      columns: [
+        { text: "THE CRAFTON", style: "brand" },
+        {
+          text: `${code}    /    v${version}${batch.status === "draft" ? "    /    DRAFT 草稿" : ""}`,
+          width: "auto",
+          style: "muted"
+        }
+      ]
+    },
+    { text: name || document.titleEn || "Supplier RFQ", style: "title" },
+    {
+      text:
+        inline(
+          ...[document.titleEn, document.titleCn].map((title) =>
+            name && title?.startsWith(name + " ") ? title.slice(name.length).trim() : title
+          )
+        ) || "Supplier RFQ / 供应商询价单",
+      color: brown,
+      margin: [0, 2, 0, 12]
     },
     table(
       [
-        ["Project / 项目", text(project.orderId || project.projectName || document.project?.projectName)],
-        ["Client / 客户", text(document.project?.clientName || project.clientCompany || project.clientName)],
-        ["Quotation due / 报价截止", text(form.dueAt ? new Date(form.dueAt).toLocaleString("en-GB") : "-")],
-        ["Currency / 币种", text(form.currency || batch.currency || "USD")]
-      ],
-      [120, "*"]
-    ),
-    { text: bilingual(document.introductionEn, document.introductionCn), margin: [0, 16, 0, 14] },
-    section("01  Product schedule / 产品清单"),
-    table(
-      [
-        ["Item / 编号", "Product / 产品", "Quantity / 数量"].map(header),
-        ...document.items.map((item) => [
-          text(item.itemNo),
-          bilingual(item.nameEn, item.nameCn),
-          `${text(item.quantity)} ${text(item.unit)}`
-        ])
-      ],
-      [100, "*", 72],
-      1
-    ),
-    section("02  Commercial requirements / 商务要求", "before"),
-    table(
-      document.commercialRequirements?.length
-        ? document.commercialRequirements.map((row) => [bilingual(row.labelEn, row.labelCn), text(row.value)])
-        : [["To confirm / 待确认", ""]],
-      [150, "*"]
-    ),
-    section("Required supplier return / 供应商回填"),
-    table(
-      document.supplierResponseFields?.length
-        ? document.supplierResponseFields.map((row) => [
-            bilingual(row.labelEn || row.key, row.labelCn),
-            "________________________________"
-          ])
-        : [["Quotation / 报价", "________________________________"]],
-      [220, "*"]
-    )
-  ];
-  document.items.forEach((item, index) => {
-    const itemImages = referencesForItem(item, prepared);
-    content.push(
-      section(`03.${index + 1}  ${text(item.itemNo)}  /  ${text(item.nameEn)}`, "before"),
-      { text: text(item.nameCn), style: "muted", margin: [0, 0, 0, 12] },
-      ...(itemImages.length
-        ? itemImages.map((reference) => ({
-            image: reference.pdfImageKey,
-            fit: [470, 235],
-            alignment: "center",
-            margin: [0, 0, 0, 14]
-          }))
-        : [{ text: "No linked product image / 未关联产品图片", style: "muted", margin: [0, 12, 0, 12] }]),
-      table(
+        [label("Client / 客户"), client || "—", label("Currency / 币种"), currency],
         [
-          ["Quantity / 数量", `${text(item.quantity)} ${text(item.unit)}`],
-          ["Dimensions / 尺寸", text(item.dimensions)],
-          ["Tolerance / 公差", text(item.tolerance)],
-          ["Material / 材质", bilingual(item.materialEn, item.materialCn)],
-          ["Finish & hardware / 饰面与五金", bilingual(item.finishColor, item.hardware)],
-          ["Compliance & notes / 合规与备注", bilingual(item.compliance, item.supplierNotes)]
-        ],
-        [145, "*"]
-      ),
+          label("Return by / 截止"),
+          quotationDue(form.dueAt || batch.due_at),
+          label("Scope / 数量"),
+          quantitySummary(document.items)
+        ]
+      ],
+      [78, "*", 78, "*"]
+    ),
+    section("01    Product schedule / 报价清单"),
+    {
+      text: "Quote each line separately, even for repeated model codes. Please state any exclusions or unpriced lines.\n请按行号逐款报价，同型号不同规格请分别报价。如有不含项目或无法报价的款式，请注明原因。",
+      margin: [0, 0, 0, 10]
+    },
+    schedule(document.items),
+    ...commercialPage(document)
+  ];
+  const used = new Set();
+  for (const item of document.items) {
+    const linked = referencesForItem(item, photos);
+    const primary = linked.find((ref) => ref.itemNo) || linked[0];
+    if (primary) used.add(primary);
+    content.push(...productPage(item, primary, currency));
+  }
+  const extra = photos.filter((ref) => !used.has(ref));
+  if (extra.length) {
+    content.push(section("Additional references / 其他参考图片", true));
+    for (const ref of extra) {
+      const lines = document.items.filter((item) => referencesForItem(item, [ref]).length).map((item) => item.itemNo);
+      content.push({
+        unbreakable: true,
+        stack: [
+          { text: distinctLines(lines.join(", ") || "Project / 整单参考", ref.name, ref.note), margin: [0, 8, 0, 8] },
+          { image: ref.pdfImageKey, fit: [470, 264], alignment: "center", margin: [0, 0, 0, 12] }
+        ]
+      });
+    }
+  }
+  const warnings = document.missingInformation || [];
+  const files = prepared.filter((ref) => !ref.image);
+  content.push(section("04    Clarifications & sign-off / 报价确认", true));
+  if (warnings.length) {
+    content.push(
       {
-        text: "Unit price / 单价: __________   MOQ / 起订量: __________   Lead days / 交期: __________",
-        margin: [0, 16, 0, 8]
+        text: "State what your price includes for each open point. Flag alternatives separately for written approval.\n请列出以下待确认事项的报价依据。替代方案请单列，待书面确认。",
+        margin: [0, 0, 0, 14]
       },
-      { text: "Material confirmed & deviations / 材质确认与偏差: __________________________________" }
-    );
-  });
-  const unmatched = prepared.filter((ref) => !document.items.some((item) => referencesForItem(item, [ref]).length));
-  if (unmatched.length) {
-    content.push(section("Additional reference images / 其他参考图片", "before"));
-    unmatched.forEach((ref) =>
-      content.push({ text: ref.name, style: "section" }, { image: ref.pdfImageKey, fit: [470, 400] })
+      table(
+        warnings.map((row, index) => [
+          label(String(index + 1).padStart(2, "0")),
+          distinctLines(row.messageEn, row.messageCn)
+        ]),
+        [24, "*"],
+        0,
+        7
+      )
     );
   }
-  content.push(section("04  Clarifications & attachments / 待确认事项与附件", "before"));
-  (document.missingInformation || []).forEach((row) =>
-    content.push({
-      text: bilingual(row.messageEn, row.messageCn),
-      margin: [0, 0, 0, 10]
-    })
-  );
-  references.forEach((ref) =>
-    content.push({
-      text: `${ref.name || "Reference"}${ref.note ? ` - ${ref.note}` : ""}`,
-      style: "muted",
-      margin: [0, 0, 0, 7]
-    })
-  );
+  if (files.length) {
+    content.push(
+      section("Separate files / 另附文件"),
+      ...files.map((ref) => ({ text: distinctLines(ref.name, ref.note), margin: [0, 0, 0, 6] }))
+    );
+  }
   content.push({
-    text: "Supplier representative / 供应商代表: ____________________\n\nSignature & date / 签名及日期: ____________________",
-    margin: [0, 25, 0, 0]
+    unbreakable: true,
+    stack: [
+      section("Notes & exclusions / 报价说明及不含项目"),
+      table([[{ text: " ", margin: [0, 35] }]], ["*"]),
+      {
+        text: "Supplier / 供应商     ________________________         Signed & dated / 签名及日期     __________________",
+        margin: [0, 24, 0, 0]
+      }
+    ]
   });
   return {
     info: { title: `${code} Supplier RFQ`, author: "The Crafton", subject: "Supplier request for quotation" },
     pageSize: "A4",
-    pageMargins: [38, 42, 38, 45],
-    defaultStyle: { font: "CraftonCJK", fontSize: 9, color: "#232220", lineHeight: 1.15 },
+    pageMargins: [38, 38, 38, 45],
+    defaultStyle: { font: "CraftonCJK", fontSize: 9.4, color: "#232220", lineHeight: 1.1 },
     styles: {
-      brand: { fontSize: 13, color: "#4A3525", characterSpacing: 2, margin: [0, 0, 0, 12] },
-      title: { fontSize: 20, color: "#4A3525" },
-      section: { fontSize: 12, color: "#4A3525", margin: [0, 16, 0, 10] },
-      muted: { fontSize: 8, color: "#776D5D" }
+      brand: { fontSize: 12, color: brown, characterSpacing: 2, margin: [0, 0, 0, 12] },
+      title: { fontSize: 21, color: brown },
+      section: { fontSize: 13, color: brown, margin: [0, 14, 0, 9] },
+      muted: { fontSize: 8.5, color: "#675D50" }
     },
     footer: (page, pages) => ({
-      text: `THE CRAFTON  |  ${code}  |  v${version}  |  ${page} / ${pages}`,
+      text: [
+        "THE CRAFTON",
+        name,
+        code,
+        "v" + version,
+        batch.status === "draft" ? "DRAFT 草稿" : "",
+        `${page} of ${pages}`
+      ]
+        .filter(Boolean)
+        .join("    /    "),
       alignment: "center",
       fontSize: 8,
       color: "#776D5D",

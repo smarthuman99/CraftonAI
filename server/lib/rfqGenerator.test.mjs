@@ -87,6 +87,38 @@ test("Supabase intake dimensions and production fields override incomplete UI it
   assert.equal(items[0].compliance, "UK Crib 5 required");
 });
 
+test("customer codes can repeat without merging verified sizes, notes, or linked photos", () => {
+  const items = mergeVerifiedIntakeItems([
+    {id:"DRAFT-ITEM-1", dimensionsText:"old size"},
+    {id:"DRAFT-ITEM-2"}
+  ], [
+    {id:"DRAFT-ITEM-2",source_item_code:"DH-13",item_type_en:"Chair",quantity:3,dimensions_text:"76 x 60 x 90 cm"},
+    {id:"DRAFT-ITEM-1",source_item_code:"DH-13",item_type_en:"Chair",quantity:1,dimensions_text:"780 x 600 x 900",
+      fabric_code:"W1", usage_location:"Suite",notes_en:"COM fabric. Supersedes original FF&E dimensions 450 x 500 x 600. Units confirmed as mm.\nVisual evidence (verify with Cho): fabric. visual confidence: 100% Item No.: 1"}
+  ]);
+  const document = buildDeterministicRfq({
+    project:{ deliveryKind:"installation",deliveryDate:"2026-12-20" },items,
+    files:[{name:"general.png"},{itemNo:"DRAFT-ITEM-1",name:"one.png"},{itemNo:"DRAFT-ITEM-2",name:"two.png"}]
+  });
+  assert.deepEqual(document.items.map(i=>i.itemNo),["L01 / DH-13","L02 / DH-13"]);
+  assert.deepEqual(document.items.map(i=>i.dimensions),["780 x 600 x 900 mm","76 x 60 x 90 cm"]);
+  assert.equal(document.items[0].itemId,"DRAFT-ITEM-1");
+  assert.equal(document.items[0].supplierNotes,"COM fabric.");
+  assert.equal(document.items[0].usage,"Suite");
+  assert.equal(document.items[0].fabricCode,"W1");
+  assert.deepEqual(document.items[0].referenceFiles,["one.png"]);
+  assert.equal(document.attachments[2].itemNo,document.items[1].itemNo);
+  assert.ok(document.commercialRequirements.some(row=>row.labelEn==="Preferred installation" && row.value==="2026-12-20"));
+  assert.ok(document.supplierResponseFields.some(field=>field.key==="dispatchDate"));
+});
+
+test("large orders retain all lines and references", () => {
+  const rows = Array.from({length: 55}, (_,i)=>({id:"SF-"+i,itemNo:"SF-"+i,name:i+".jpg",typeEn:"Chair",quantity:1}));
+  const document = buildDeterministicRfq({items:rows, files:rows});
+  assert.equal(document.items.length,55);
+  assert.equal(document.attachments[54].itemNo,"SF-54");
+});
+
 test("quantity units are independent of dimension units and missing quantity is flagged", () => {
   const document = buildDeterministicRfq({ project: {}, items: [
     { typeEn: "Bistro Set", quantity: 10, unit: "sets", dimensions: "600 x 600 x 710 mm" },

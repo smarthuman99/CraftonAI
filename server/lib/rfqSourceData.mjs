@@ -1,6 +1,8 @@
 import { activeProjectJob } from "../../shared/clientProjectEditing.mjs";
 import { referenceStorageLocation } from "../../shared/rfqReferences.mjs";
 import { isUnconfirmed } from "../../shared/rfqValidation.mjs";
+import { customerItemRef } from "../../shared/customerItemRef.mjs";
+import { readCustomerDelivery } from "../../shared/intakeDelivery.mjs";
 const MAX_EMAIL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const MAX_EMAIL_ATTACHMENTS = 12;
 
@@ -25,6 +27,7 @@ export async function enrichRfqContextFromSupabase({ supabase, context = {} }) {
 
   const intake = mergeProjectIntakeJobs(jobs) || context.intake || {};
   const intakeProject = intake.project || {};
+  const timing = readCustomerDelivery(intake.customer_delivery || {});
   const catalogueFiles = buildIntakeReferenceFiles(intake, supabase.supabaseUrl);
   const verifiedProject = projects[0] || {};
   const present = (...values) => values.find((value) => !isUnconfirmed(value)) || "";
@@ -34,8 +37,13 @@ export async function enrichRfqContextFromSupabase({ supabase, context = {} }) {
       ...(context.project || {}),
       projectName: present(verifiedProject.name, intakeProject.name, context.project?.projectName),
       clientName: present(verifiedProject.client_name, intakeProject.client_name, context.project?.clientName),
-      destination: present(intakeProject.delivery_address, intakeProject.destination, context.project?.destination),
-      deliveryDate: present(intakeProject.desired_delivery_date, context.project?.deliveryDate),
+      destination: present(intakeProject.delivery_address, intakeProject.destination,
+        timing && [timing.city, timing.country].join(", "), context.project?.destination),
+      deliveryKind: timing?.kind || "arrival",
+      deliveryDate: timing?.kind === "undecided" ? "" : present(
+        intakeProject.desired_delivery_date, intakeProject.delivery_window,
+        [timing?.start, timing?.end].filter(Boolean).join(" – "), context.project?.deliveryDate
+      ),
       packaging: present(intake.packaging, context.project?.packaging),
       id: projectId
     },
@@ -149,23 +157,24 @@ export function mergeProjectIntakeJobs(jobs = []) {
 }
 
 export function mergeVerifiedIntakeItems(contextItems = [], intakeItems = []) {
-  const verifiedByKey = new Map();
-  intakeItems.forEach((item, index) => {
-    [item.id, item.itemNo, item.item_type_en, item.typeEn, item.item_type_cn, item.typeCn, index]
-      .filter((value) => value !== undefined && value !== null && String(value).trim())
-      .forEach((value) => verifiedByKey.set(String(value).trim().toLowerCase(), item));
+  const key = value => String(value ?? "").trim().toLowerCase();
+  const byId = new Map();
+  const byName = new Map();
+  intakeItems.forEach((item) => {
+    for (const id of [item.id, item.itemNo].map(key).filter(Boolean)) byId.set(id, item);
+    // Only a unique product name can serve as a fallback (e.g. two different desk chairs).
+    for (const name of new Set([item.item_type_en, item.typeEn, item.item_type_cn, item.typeCn].map(key).filter(Boolean))) {
+      byName.set(name, byName.has(name) ? null : item);
+    }
   });
   const usedVerifiedItems = new Set();
   const baseItems = contextItems.length ? contextItems : intakeItems;
   const mergedItems = baseItems.map((current, index) => {
-    const currentKey = String(
-      current.id || current.itemNo || current.typeEn || current.nameEn || current.typeCn || current.nameCn || index
-    )
-      .trim()
-      .toLowerCase();
-    const verified = verifiedByKey.get(currentKey) || intakeItems[index] || {};
+    const verified = !contextItems.length ? current :
+      byId.get(key(current.id)) || byId.get(key(current.itemNo)) ||
+      byName.get(key(current.typeEn || current.nameEn || current.typeCn || current.nameCn)) || intakeItems[index] || {};
     if (verified && Object.keys(verified).length) usedVerifiedItems.add(verified);
-    const dimensions = verified.dimensions || {};
+    const dimensions = typeof verified.dimensions === "object" && verified.dimensions || {};
     const assembledDimensions = [
       dimensions.length && `L ${dimensions.length}`,
       dimensions.width && `W ${dimensions.width}`,
@@ -174,12 +183,14 @@ export function mergeVerifiedIntakeItems(contextItems = [], intakeItems = []) {
       .filter(Boolean)
       .join(" x ");
     const dimensionText =
-      verified.dimensions_text ||
+      verified.dimensions_text || (typeof verified.dimensions === "string" && verified.dimensions) ||
       (assembledDimensions ? `${assembledDimensions}${dimensions.unit ? ` ${dimensions.unit}` : ""}` : "");
 
     return {
       ...current,
       id: current.id || verified.id,
+      intakeItemId: verified.id || current.id || String(index + 1),
+      customerModel: customerItemRef(verified) || customerItemRef(current),
       itemNo: current.itemNo || current.id || verified.id || `ITEM-${index + 1}`,
       typeCn: verified.item_type_cn || current.typeCn || current.nameCn,
       typeEn: verified.item_type_en || current.typeEn || current.nameEn,
@@ -187,16 +198,18 @@ export function mergeVerifiedIntakeItems(contextItems = [], intakeItems = []) {
       quantityUnit: verified.quantity_unit || verified.quantityUnit ||
         (/^\s*\d+(?:\.\d+)?\s*(sets?|套)\s*$/i.test(verified.quantity_text || "") ? "sets" : current.quantityUnit ||
           (/^(pcs?|pieces?|sets?|套|件)$/i.test(verified.unit || current.unit || "") ? verified.unit || current.unit : "pcs")),
-      dimensions: dimensionText || current.dimensions,
+      dimensions: dimensionText || current.dimensionsText || current.dimensions,
+      dimensionsText: dimensionText || current.dimensionsText,
       dimensionUnit: dimensions.unit || current.dimensionUnit,
       tolerance: verified.tolerance || current.tolerance,
       materialCn: verified.material_cn || current.materialCn,
       materialEn: verified.material_en || current.materialEn,
-      finish: verified.finish || current.finish,
-      color: verified.color || current.color || current.colour,
+      finish: verified.finish || verified.finish_en || verified.finish_cn || current.finish,
+      color: verified.color || verified.color_en || verified.color_cn || current.color || current.colour,
+      fabricCode: verified.fabric_code || current.fabricCode,
       hardware: verified.hardware || current.hardware || current.base,
-      compliance: verified.fire_standard || current.compliance || current.fireSafetyStandard,
-      usage: verified.usage_location || current.usage || current.useLocation,
+      compliance: verified.fire_standard || current.compliance || current.fireStandard || current.fireSafetyStandard,
+      usage: verified.usage_location || current.usage || current.usageLocation || current.useLocation,
       notes: verified.notes_en || verified.notes_cn || current.notes || current.note,
       imageUrl: verified.image_url || verified.imageUrl || verified.preview_url || current.imageUrl,
       unitPrice: Number(

@@ -58,6 +58,28 @@ test("printable supplier attachment includes response columns", () => {
   assert.match(html, /UK BS 5852/);
 });
 
+test("mail attachment separates commercial terms from the product schedule and does not include private URLs", () => {
+  const options = {
+    rfqCode: "RFQ-2",
+    document: {
+      ...document,
+      items: [{ ...document.items[0], supplierNotes: "Check hinge", fabricCode: "COM-22", usage: "Lobby" }],
+      attachments: [{ name: "item.png", url: "https://example.com/private-url" }],
+      commercialRequirements: [
+        { labelEn: "Preferred installation", value: "2027-01-01" },
+        { labelEn: "Quotation currency", value: "GBP" },
+        { labelEn: "Delivery destination", value: "Waterloo" }
+      ]
+    }
+  };
+  const html = renderSupplierRfqAttachment(options);
+  assert.doesNotMatch(html, /private-url|window.print|<script|Required delivery/);
+  for (const value of ["GBP", "Waterloo", "Preferred installation", "2027-01-01", "COM-22", "Lobby", "Check hinge"]) {
+    assert.ok(html.includes(value), value);
+  }
+  assert.match(buildRfqResponseCsv(options), /COM-22.*Lobby.*Check hinge/);
+});
+
 test("dispatch status does not expose secrets", () => {
   const previousKey = process.env.RESEND_API_KEY;
   const previousFrom = process.env.RFQ_FROM_EMAIL;

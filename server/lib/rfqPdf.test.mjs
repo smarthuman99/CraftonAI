@@ -46,6 +46,46 @@ test("PDF contains embedded product images and readable bilingual text without n
   );
 });
 
+test("duplicate project uploads never replace the primary product photo or repeat on every page", async () => {
+  const photo = async (background) =>
+    "data:image/png;base64," +
+    (
+      await sharp({
+        create: { width: 40, height: 20, channels: 3, background }
+      })
+        .png()
+        .toBuffer()
+    ).toString("base64");
+  const sofa = await photo("red");
+  const chair = await photo("blue");
+  const extra = await photo("green");
+  const definition = await buildRfqPdfDefinition({
+    project: {},
+    batch: { rfq_code: "TEST" },
+    document: {
+      items: ["Sofa", "Chair"].map((itemNo) => ({
+        itemNo,
+        quantity: 1,
+        unit: "pcs",
+        referenceFiles: ["extra.png", "upload.png"]
+      }))
+    },
+    references: [
+      { name: "extra.png", url: extra },
+      { name: "upload.png", url: chair },
+      { name: "chair.png", itemNo: "Chair", url: chair },
+      { name: "sofa.png", itemNo: "Sofa", url: sofa }
+    ]
+  });
+  assert.equal(Object.keys(definition.images).length, 3);
+  const pages = definition.content.filter((node) => node.image);
+  assert.deepEqual(
+    pages.map((page) => definition.images[page.image]),
+    [sofa, chair]
+  );
+  assert.match(JSON.stringify(definition.content), /extra.png/);
+});
+
 test("product references never match by array position or override an explicit item ID", () => {
   const item = { itemNo: "A", referenceFiles: ["legacy.png", "wrong.png"] };
   const refs = [{ name: "wrong.png", itemNo: "B" }, { name: "legacy.png" }, { name: "new.png", itemNo: "A" }];

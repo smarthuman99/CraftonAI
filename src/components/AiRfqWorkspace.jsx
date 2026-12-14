@@ -3,9 +3,20 @@ import { buildRfqWorkbook } from "./rfqExcel";
 import { buildRfqPdf } from "./rfqPdf";
 import { archiveRfqExport, downloadRfqBlob, readArchivedRfqFile } from "./rfqArchive";
 import { isImageReference, resolveRfqReference } from "../../shared/rfqReferences.mjs";
-import { rfqReviewWarnings } from "../../shared/rfqValidation.mjs";
+import { isUnconfirmed, rfqReviewWarnings } from "../../shared/rfqValidation.mjs";
+import { commercialField, quotationDue } from "../../shared/rfqPresentation.mjs";
 
 import { callWorkflowAi } from "./workflowAiClient.js";
+
+function withQuotationTerms(document, form) {
+  const values = { currency: form.currency, dueAt: quotationDue(form.dueAt) };
+  return {
+    ...document,
+    commercialRequirements: document.commercialRequirements.map((row) =>
+      commercialField(row) ? { ...row, value: values[commercialField(row)] } : row
+    )
+  };
+}
 
 function futureInput(days = 7) {
   const date = new Date(Date.now() + days * 86400000);
@@ -301,13 +312,14 @@ export default function AiRfqWorkspace({
         notes: targetBatch?.notes || form.notes,
         supplierIds: targetSupplierIds
       };
-      setDocument(result.document);
+      const generated = withQuotationTerms(result.document, nextForm);
+      setDocument(generated);
       setGeneration(result.generation);
       setActiveBatchId(targetBatch?.id || null);
       setStatus("draft");
       setForm(nextForm);
       await persist("draft", {
-        document: result.document,
+        document: generated,
         generation: result.generation,
         activeBatchId: targetBatch?.id || null,
         form: nextForm
@@ -616,6 +628,15 @@ export default function AiRfqWorkspace({
     if (status !== "draft") setStatus("draft");
   }
 
+  function updateQuotation(field, value) {
+    const next = { ...form, [field]: value };
+    setForm(next);
+    if (document) {
+      setDocument(withQuotationTerms(document, next));
+      setStatus("draft");
+    }
+  }
+
   async function exportReferences() {
     return Promise.all(
       (document.attachments || []).map(async (file) => ({
@@ -800,15 +821,11 @@ export default function AiRfqWorkspace({
       <div className="ai-rfq-controls">
         <label>
           <span>{t("Quotation due", "报价截止")}</span>
-          <input
-            type="datetime-local"
-            value={form.dueAt}
-            onChange={(e) => setForm({ ...form, dueAt: e.target.value })}
-          />
+          <input type="datetime-local" value={form.dueAt} onChange={(e) => updateQuotation("dueAt", e.target.value)} />
         </label>
         <label>
           <span>{t("Currency", "币种")}</span>
-          <select value={form.currency} onChange={(e) => setForm({ ...form, currency: e.target.value })}>
+          <select value={form.currency} onChange={(e) => updateQuotation("currency", e.target.value)}>
             <option>USD</option>
             <option>CNY</option>
             <option>GBP</option>
@@ -1092,7 +1109,7 @@ export default function AiRfqWorkspace({
               <table className="admin-mini-table">
                 <thead>
                   <tr>
-                    <th>#</th>
+                    <th>{t("Line / model", "行号 / 型号")}</th>
                     <th>{t("Item", "品项")}</th>
                     <th>{t("Qty", "数量")}</th>
                     <th>{t("Dimensions / tolerance", "尺寸 / 公差")}</th>
@@ -1108,6 +1125,16 @@ export default function AiRfqWorkspace({
                       <td>
                         <input value={item.nameCn} onChange={(e) => updateItem(index, "nameCn", e.target.value)} />
                         <input value={item.nameEn} onChange={(e) => updateItem(index, "nameEn", e.target.value)} />
+                        {item.fabricCode && (
+                          <small>
+                            {t("Fabric", "面料编号")} {item.fabricCode}
+                          </small>
+                        )}
+                        {item.usage && !isUnconfirmed(item.usage) && (
+                          <small>
+                            {t("Location", "使用位置")} {item.usage}
+                          </small>
+                        )}
                       </td>
                       <td>
                         <input
@@ -1164,15 +1191,18 @@ export default function AiRfqWorkspace({
             <div className="ai-rfq-lower-grid">
               <section>
                 <h4>{t("Commercial requirements", "商务要求")}</h4>
-                {document.commercialRequirements.map((row, index) => (
-                  <label key={`${row.labelEn}-${index}`}>
-                    <span>
-                      {row.labelCn}
-                      <small>{row.labelEn}</small>
-                    </span>
-                    <input value={row.value} onChange={(e) => updateCommercial(index, e.target.value)} />
-                  </label>
-                ))}
+                {document.commercialRequirements.map(
+                  (row, index) =>
+                    !commercialField(row) && (
+                      <label key={`${row.labelEn}-${index}`}>
+                        <span>
+                          {row.labelCn}
+                          <small>{row.labelEn}</small>
+                        </span>
+                        <input value={row.value} onChange={(e) => updateCommercial(index, e.target.value)} />
+                      </label>
+                    )
+                )}
               </section>
               <section>
                 <h4>{t("Supplier must return", "供应商必须回复")}</h4>

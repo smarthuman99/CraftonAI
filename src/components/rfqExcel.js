@@ -1,4 +1,6 @@
 import { isImageReference, referencesForItem } from "../../shared/rfqReferences.mjs";
+import { commercialTerms, distinctLines, quantitySummary, quotationDue } from "../../shared/rfqPresentation.mjs";
+import { isUnconfirmed } from "../../shared/rfqValidation.mjs";
 
 const COLORS = {
   cream: "FFEFE7D6",
@@ -6,7 +8,7 @@ const COLORS = {
   ink: "FF232220",
   walnut: "FF4A3525",
   stone: "FF8F8064",
-  input: "FFF3E5C9",
+  input: "FFFFE8AB",
   line: "FFD7CEBD"
 };
 
@@ -197,15 +199,15 @@ function styleInput(cell) {
 }
 
 function styleHeader(cell) {
-  cell.font = { name: "Arial", size: 9, bold: true, color: { argb: COLORS.paper } };
+  cell.font = { name: "Arial", size: 10, bold: true, color: { argb: COLORS.paper } };
   cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.walnut } };
   cell.border = borders;
   cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
 }
 
 function styleRequestCell(cell) {
-  cell.font = { name: "Arial", size: 9, color: { argb: COLORS.ink } };
-  cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.paper } };
+  cell.font = { name: "Arial", size: 10, color: { argb: COLORS.ink } };
+  cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFFFF" } };
   cell.border = borders;
   cell.alignment = { vertical: "top", wrapText: true };
 }
@@ -237,16 +239,334 @@ export async function imageAsBase64(url) {
   }
   if (!/^image\/(png|jpe?g)$/i.test(blob.type)) throw new Error("This browser cannot convert this reference image.");
   const bytes = new Uint8Array(await blob.arrayBuffer());
+  const png = blob.type === "image/png" && bytes.length >= 24 ? new DataView(bytes.buffer) : null;
   let binary = "";
   for (let index = 0; index < bytes.length; index += 8192)
     binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
   return {
     base64: `data:${blob.type};base64,${globalThis.btoa(binary)}`,
-    extension: blob.type.includes("png") ? "png" : "jpeg"
+    extension: blob.type.includes("png") ? "png" : "jpeg",
+    ...(png ? { width: png.getUint32(16), height: png.getUint32(20) } : {})
   };
 }
 
-export async function buildRfqWorkbook({ project, batch, document, form, references = [] }) {
+// A photograph can arrive twice, as an upload and as a line-specific reference.
+// Keep its line association and render unassigned images separately.
+export async function prepareRfqReferences(items, references) {
+  const prepared = [];
+  for (const file of references) {
+    if (!isImageReference(file)) {
+      prepared.push(file);
+      continue;
+    }
+    try {
+      if (!file.url) throw new Error("Missing image URL");
+      prepared.push({ ...file, image: await imageAsBase64(file.url) });
+    } catch {
+      throw new Error(`参考图片无法嵌入：${file.name}。请刷新后重试。 / Reference image could not be embedded.`);
+    }
+  }
+  const linked = new Set(
+    prepared
+      .filter((ref) => ref.itemNo && ref.image && items.some((item) => item.itemNo === ref.itemNo))
+      .map((ref) => ref.image.base64)
+  );
+  return prepared
+    .filter((ref) => !ref.image || ref.itemNo || ref.note || !linked.has(ref.image.base64))
+    .map((ref) => {
+      // Earlier drafts automatically added every project upload to every line.
+      if (!ref.itemNo && items.length > 1 && items.every((item) => item.referenceFiles?.includes(ref.name))) {
+        return { ...ref, projectOnly: true };
+      }
+      return ref;
+    });
+}
+
+function lineCount(value, width) {
+  return String(value ?? "")
+    .split("\n")
+    .reduce((sum, line) => {
+      const units = line.replace(/[\u0100-\uffff]/g, "xx").length;
+      return sum + Math.max(1, Math.ceil(units / Math.max(1, width - 3)));
+    }, 0);
+}
+
+function block(sheet, row, start, end, value, style = styleRequestCell) {
+  if (end > start) sheet.mergeCells(row, start, row, end);
+  const cell = sheet.getCell(row, start);
+  cell.value = value;
+  style(cell);
+  cell.alignment = { ...cell.alignment, vertical: "middle", indent: 1, horizontal: "left" };
+  return cell;
+}
+
+function writeForm(sheet, { project, document, batch, form }, additionalResponses) {
+  sheet.columns = [21, 7, 7, 7, 7, 8, 21, 9, 9, 9, 10, 21, 12, 12, 12].map((width) => ({ width }));
+  sheet.properties.defaultRowHeight = 24;
+  const title = block(
+    sheet,
+    1,
+    1,
+    15,
+    "THE CRAFTON     /     SUPPLIER RFQ     供应商询价单      ·      v" +
+      (batch.payload?.version || 1) +
+      (batch.status === "draft" ? "     DRAFT / 草稿" : ""),
+    styleHeader
+  );
+  title.font = { ...title.font, size: 16 };
+  sheet.getRow(1).height = 38;
+  block(
+    sheet,
+    2,
+    1,
+    15,
+    quantitySummary(document.items) +
+      "     ·     01   Supplier details / 供应商资料     →     02   Quote Lines / 逐款报价     →     03   Product References / 参考资料",
+    styleLabel
+  );
+  sheet.getRow(2).height = 30;
+  const details = [
+    ["RFQ / 询价编号", batch.rfq_code],
+    ["Project / 项目", document.project?.projectName || project.projectName || project.orderId],
+    ["Client / 客户", document.project?.clientName || project.clientCompany || project.clientName || "—"],
+    ["Return by / 报价截止", quotationDue(form.dueAt || batch.due_at)],
+    ["Requested currency / 询价币种", form.currency || batch.currency || "USD"]
+  ];
+  details.forEach(([label, value], index) => {
+    const start = 1 + 3 * index;
+    block(sheet, 3, start, start + 2, label, styleLabel);
+    const cell = block(sheet, 4, start, start + 2, value);
+    cell.font = { ...cell.font, bold: true };
+  });
+  sheet.getRow(4).height = Math.max(38, ...details.map(([, value]) => 10 + 16 * lineCount(value, 20)));
+  block(
+    sheet,
+    5,
+    1,
+    15,
+    "Fill the yellow cells here and on Quote Lines. Explain any exclusions or unpriced lines, then return the complete .xlsx file.\n请填写本页和 Quote Lines 页的黄色单元格。请注明不含费用及未报价原因，回传完整的 Excel 文件。",
+    styleHeader
+  );
+  sheet.getRow(5).height = 44;
+
+  const labels = [
+    ["Company\n供应商名称", "Quote no.\n报价编号", "Currency\n报价币种"],
+    ["Contact\n联系人", "Valid until\n报价有效期至", "Overall MOQ\n整单起订量"],
+    ["Email\n联系邮箱", "Lead time (days)\n生产周期（天）", "Payment terms\n付款条件"],
+    ["Material approval\n材质确认", "Delivery terms\n交货条款及地点", "Packing & freight\n包装及运费"]
+  ];
+  labels.forEach((row, i) => {
+    row.forEach((label, j) => {
+      const start = [1, 7, 12][j];
+      block(sheet, i + 6, start, start, label, styleLabel);
+      block(sheet, i + 6, start + 1, [6, 11, 15][j], null, styleInput);
+    });
+    sheet.getRow(i + 6).height = i === 3 ? 52 : 40;
+  });
+  sheet.getCell("M6").value = form.currency || batch.currency || "USD";
+  sheet.getCell("H7").numFmt = "yyyy-mm-dd";
+  block(sheet, 10, 1, 1, "Exclusions / notes\n不含费用及备注", styleLabel);
+  block(sheet, 10, 2, 15, null, styleInput);
+  sheet.getRow(10).height = 45;
+  let row = 11;
+  if (additionalResponses.length) {
+    block(sheet, row++, 1, 15, "Other supplier terms / 其他报价条件", styleHeader);
+    additionalResponses.forEach((field) => {
+      const label = distinctLines(field.labelEn || field.key, field.labelCn);
+      block(sheet, row, 1, 4, label, styleLabel);
+      const input = block(sheet, row, 5, 15, null, styleInput);
+      if (field.key === "dispatchDate") input.numFmt = "yyyy-mm-dd";
+      sheet.getRow(row++).height = Math.max(38, 8 + 15 * lineCount(label, 38));
+    });
+  }
+  block(sheet, row++, 1, 15, "Order requirements / 整单要求", styleHeader);
+  const intro = distinctLines(document.introductionEn, document.introductionCn);
+  if (intro) {
+    block(sheet, row, 1, 15, intro);
+    sheet.getRow(row++).height = 10 + 16 * lineCount(intro, 130);
+  }
+  for (const term of commercialTerms(document)) {
+    const label = distinctLines(term.labelEn, term.labelCn);
+    block(sheet, row, 1, 4, label, styleLabel);
+    block(sheet, row, 5, 15, term.value);
+    sheet.getRow(row++).height = 9 + 15 * Math.max(lineCount(label, 36), lineCount(term.value, 104));
+  }
+  if (document.missingInformation?.length) {
+    block(sheet, row++, 1, 15, "Please clarify in your quotation / 请在报价中说明", styleHeader);
+    for (const warning of document.missingInformation) {
+      const note = distinctLines(warning.messageEn, warning.messageCn);
+      block(sheet, row, 1, 15, note);
+      sheet.getRow(row++).height = 9 + 15 * lineCount(note, 130);
+    }
+  }
+}
+
+function placeImage(sheet, ref, col, row, width, height, offset = 6) {
+  const { width: w, height: h } = ref.image;
+  const scale = w && h ? Math.min(width / w, height / h) : 1;
+  // ExcelJS emits an invalid editAs attribute on oneCellAnchor. With two
+  // markers the image also survives round trips through other XLSX readers.
+  const marker = (x, y) => {
+    // DrawingML uses EMUs. Row heights are points and image extents are pixels.
+    return {
+      nativeCol: col,
+      nativeRow: row - 1,
+      nativeColOff: Math.round(x * 9525),
+      nativeRowOff: Math.round(offset * 12700 + y * 9525)
+    };
+  };
+  sheet.addImage(ref.imageId, {
+    tl: marker(6, 0),
+    br: marker(6 + (w ? w * scale : width), h ? h * scale : height),
+    editAs: "oneCell"
+  });
+}
+
+function writeLines(sheet, items, references, currency) {
+  sheet.columns = [21, 32, 10, 10, 29, 30, 26, 32, 16, 17, 12, 16, 21, 25, 25].map((width) => ({ width }));
+  block(sheet, 1, 1, 2, "02    Quote Lines / 逐款报价", styleHeader);
+  block(sheet, 1, 3, 8, "Order specifications / 订单规格     ·     " + quantitySummary(items), styleHeader);
+  const supplierHeader = "Supplier input in yellow / 黄色区域由供应商填写     ·     ";
+  block(sheet, 1, 9, 15, { formula: `"${supplierHeader}"&RFQ!M6`, result: supplierHeader + currency }, styleHeader);
+  sheet.getRow(1).height = 30;
+  const headers = [
+    "Line / model\n行号及客户型号",
+    "Product\n产品名称",
+    "Qty\n数量",
+    "Unit\n单位",
+    "Dimensions / tolerance\n尺寸及公差",
+    "Material / fabric\n材质及面料编号",
+    "Finish / hardware\n饰面及五金",
+    "Compliance / notes\n合规要求及说明",
+    "Unit price\n单价",
+    "Amount\n自动小计",
+    "MOQ\n起订量",
+    "Lead days\n生产天数",
+    "Material OK?\n材质确认",
+    "Deviations\n偏差或替代方案",
+    "Remarks\n报价备注"
+  ];
+  const head = sheet.getRow(2);
+  head.values = headers;
+  head.height = 46;
+  head.eachCell(styleLabel);
+  const overflow = [];
+  items.forEach((item, index) => {
+    const number = index + 3;
+    const row = sheet.getRow(number);
+    const photos = referencesForItem(item, references).filter((ref) => ref.image);
+    const image = photos.find((ref) => ref.itemNo) || photos[0];
+    const values = [
+      item.itemNo,
+      distinctLines(item.nameEn, item.nameCn, isUnconfirmed(item.usage) ? "" : "Location / 位置  " + item.usage),
+      item.quantity,
+      item.unit,
+      distinctLines(item.dimensions, "Tolerance / 公差  " + (item.tolerance || "—")),
+      distinctLines(item.materialEn, item.materialCn, item.fabricCode && "Fabric / 面料 " + item.fabricCode),
+      distinctLines("Finish / 饰面  " + (item.finishColor || "—"), "Hardware / 五金  " + (item.hardware || "—")),
+      distinctLines("Compliance / 合规  " + (item.compliance || "—"), item.supplierNotes)
+    ];
+    let height = 68;
+    for (const [i, value] of values.entries()) {
+      const cell = row.getCell(i + 1);
+      styleRequestCell(cell);
+      const lines = lineCount(value, sheet.columns[i].width);
+      if (lines > (i === 1 && image ? 17 : 22)) {
+        overflow.push({ title: item.itemNo + "    " + headers[i].replace("\n", " / "), value });
+        cell.value = "See Product References\n详见参考资料页";
+        if (i === 1 && image) height = Math.max(height, 148);
+        continue;
+      }
+      cell.value = value;
+      if (i < 4) cell.font = { ...cell.font, bold: true };
+      if (i === 2) cell.alignment = { horizontal: "center", vertical: "top" };
+      height = Math.max(height, 14 + 16 * lines + (i === 1 && image ? 102 : 0));
+    }
+    row.height = height;
+    if (image) placeImage(sheet, image, 1, number, 175, 112, height - 93);
+    for (const column of [9, 11, 12, 13, 14, 15]) styleInput(row.getCell(column));
+    for (const column of [9, 11, 12]) {
+      row.getCell(column).dataValidation = {
+        type: "decimal",
+        operator: column === 9 ? "greaterThan" : "greaterThanOrEqual",
+        formulae: [0],
+        allowBlank: true,
+        showErrorMessage: true,
+        error:
+          column === 9
+            ? "Enter a positive price or leave blank / 请填写正数单价或留空"
+            : "Enter a non-negative number / 请填写非负数字"
+      };
+    }
+    row.getCell(13).dataValidation = {
+      type: "list",
+      allowBlank: true,
+      formulae: ['"Yes / 是,No / 否,Conditional / 有条件"']
+    };
+    const amount = row.getCell(10);
+    styleLabel(amount);
+    amount.value = { formula: `IF(COUNT(C${number},I${number})=2,C${number}*I${number},"")` };
+    amount.numFmt = row.getCell(9).numFmt = "#,##0.00";
+  });
+  const total = items.length + 3;
+  block(sheet, total, 1, 9, "Quoted goods subtotal / 已报价货品小计", styleHeader);
+  const subtotal = sheet.getCell(total, 10);
+  styleHeader(subtotal);
+  subtotal.value = { formula: `IF(COUNT(I3:I${total - 1})=0,"",SUM(J3:J${total - 1}))` };
+  subtotal.numFmt = "#,##0.00";
+  block(
+    sheet,
+    total,
+    11,
+    15,
+    { formula: `COUNT(I3:I${total - 1})&" / "&ROWS(I3:I${total - 1})&" lines quoted / 已报价"` },
+    styleHeader
+  );
+  sheet.getRow(total).height = 34;
+  sheet.autoFilter = { from: "A2", to: "O" + (total - 1) };
+  return overflow;
+}
+
+function writeReferences(sheet, items, references, overflow) {
+  sheet.columns = [48, 88].map((width) => ({ width }));
+  block(sheet, 1, 1, 2, "03    Product References / 产品参考资料", styleHeader);
+  sheet.getRow(1).height = 34;
+  let row = 2;
+  if (!references.length) {
+    block(sheet, row, 1, 2, "No linked reference files / 无关联参考文件");
+    sheet.getRow(row++).height = 32;
+  }
+  for (const ref of references) {
+    const linked = items.filter((item) => referencesForItem(item, [ref]).length);
+    const info = linked
+      .map((item) =>
+        distinctLines(
+          item.itemNo,
+          item.nameEn,
+          item.nameCn,
+          item.quantity + " " + item.unit + "    " + (item.dimensions || "")
+        )
+      )
+      .join("\n");
+    const description = distinctLines(info || "Project / 整单参考", !info && ref.image ? ref.name : "", ref.note);
+    const caption = block(sheet, row, 2, 2, description);
+    caption.font = { ...caption.font, size: 12 };
+    sheet.getRow(row).height = Math.min(400, Math.max(ref.image ? 186 : 72, lineCount(description, 64) * 20 + 12));
+    if (ref.image) placeImage(sheet, ref, 0, row, 278, 222);
+    else block(sheet, row, 1, 1, "Separate file / 独立文件\n" + ref.name, styleLabel);
+    row++;
+  }
+  for (const { title, value } of overflow) {
+    block(sheet, row, 1, 2, title, styleHeader);
+    sheet.getRow(row++).height = 32;
+    for (const chunk of String(value).match(/[^\n]{1,800}/gu) || []) {
+      block(sheet, row, 1, 2, chunk);
+      sheet.getRow(row++).height = 12 + 16 * lineCount(chunk, 110);
+    }
+  }
+}
+
+export async function buildRfqWorkbook({ project, batch, document, form = {}, references = [] }) {
   if (!document?.items?.length) throw new Error("The RFQ has no BOM item rows.");
   if (!batch?.id || !batch?.rfq_code) throw new Error("Save and approve the RFQ before creating Excel.");
 
@@ -260,345 +580,70 @@ export async function buildRfqWorkbook({ project, batch, document, form, referen
   workbook.modified = new Date();
   workbook.calcProperties.fullCalcOnLoad = true;
 
-  const sheet = workbook.addWorksheet("RFQ", {
-    views: [{ state: "frozen", ySplit: 14, showGridLines: false }],
-    pageSetup: { orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 }
-  });
-  sheet.properties.defaultRowHeight = 22;
-  sheet.columns = [
-    { key: "itemNo", width: 13 },
-    { key: "item", width: 28 },
-    { key: "quantity", width: 10 },
-    { key: "unit", width: 9 },
-    { key: "dimensions", width: 25 },
-    { key: "material", width: 25 },
-    { key: "finish", width: 23 },
-    { key: "compliance", width: 24 },
-    { key: "unitPrice", width: 17 },
-    { key: "lineTotal", width: 17 },
-    { key: "lineMoq", width: 12 },
-    { key: "leadDays", width: 15 },
-    { key: "materialConfirmed", width: 18 },
-    { key: "deviation", width: 26 },
-    { key: "supplierNotes", width: 28 }
-  ];
-
-  sheet.mergeCells("A1:O1");
-  const title = sheet.getCell("A1");
-  title.value = "THE CRAFTON · SUPPLIER REQUEST FOR QUOTATION";
-  title.font = { name: "Arial", size: 19, bold: true, color: { argb: COLORS.paper } };
-  title.fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.walnut } };
-  title.alignment = { vertical: "middle" };
-  sheet.getRow(1).height = 34;
-
-  sheet.mergeCells("A2:O2");
-  const subtitle = sheet.getCell("A2");
-  subtitle.value = `${document.titleEn || "Request for Quotation"} / ${document.titleCn || "供应商询价单"}`;
-  subtitle.font = { name: "Arial", size: 13, bold: true, color: { argb: COLORS.ink } };
-  subtitle.fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.paper } };
-
-  const metaLabels = ["RFQ / 询价编号", "Project / 项目", "Client / 客户", "Due / 截止", "Currency / 币种"];
-  const metaValues = [
-    batch.rfq_code,
-    project.orderId || project.projectName || project.id,
-    document.project?.clientName || project.clientName || project.clientCompany || "-",
-    form.dueAt ? new Date(form.dueAt).toLocaleString("en-GB") : "-",
-    form.currency || batch.currency || "USD"
-  ];
-  for (let index = 0; index < metaLabels.length; index += 1) {
-    const start = index * 3 + 1;
-    const labelCell = sheet.getCell(3, start);
-    const valueCell = sheet.getCell(4, start);
-    sheet.mergeCells(3, start, 3, start + 2);
-    sheet.mergeCells(4, start, 4, start + 2);
-    labelCell.value = metaLabels[index];
-    valueCell.value = metaValues[index];
-    styleLabel(labelCell);
-    styleRequestCell(valueCell);
-    valueCell.font = { name: "Arial", size: 10, bold: true, color: { argb: COLORS.ink } };
+  const prepared = await prepareRfqReferences(document.items, references);
+  for (const ref of prepared) {
+    if (ref.image) ref.imageId = workbook.addImage({ base64: ref.image.base64, extension: ref.image.extension });
   }
-
-  sheet.mergeCells("A5:O5");
-  const instruction = sheet.getCell("A5");
-  instruction.value =
-    "SUPPLIER: Complete all warm-coloured cells and return this .xlsx file without deleting the hidden identification sheet. / 供应商：请填写所有暖色单元格，并保留隐藏识别页后回传本文件。";
-  instruction.font = { name: "Arial", size: 10, italic: true, color: { argb: COLORS.walnut } };
-  instruction.fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.cream } };
-  instruction.alignment = { wrapText: true, vertical: "middle" };
-  sheet.getRow(5).height = 30;
-
-  const fields = [
-    ["Supplier company / 供应商公司", "B6:F6", ""],
-    ["Quote reference / 报价编号", "H6:K6", `${batch.rfq_code}-SUPPLIER`],
-    ["Currency / 币种", "M6:O6", form.currency || batch.currency || "USD"],
-    ["Contact person / 联系人", "B7:F7", ""],
-    ["Valid until / 有效期", "H7:K7", ""],
-    ["Overall MOQ / 总起订量", "M7:O7", ""],
-    ["Contact email / 联系邮箱", "B8:F8", ""],
-    ["Production lead days / 生产交期（天）", "H8:K8", ""],
-    ["Payment terms / 付款条件", "M8:O8", ""],
-    ["Material confirmation / 材质确认", "B9:F9", ""],
-    ["Delivery / Incoterm / 交货条款", "H9:K9", ""],
-    ["Packing / 包装", "M9:O9", ""],
-    ["Supplier notes / 供应商备注", "B10:O11", ""]
-  ];
-  const labelCells = ["A6", "G6", "L6", "A7", "G7", "L7", "A8", "G8", "L8", "A9", "G9", "L9", "A10"];
-  fields.forEach(([label, range, value], index) => {
-    const [start, end] = range.split(":");
-    sheet.mergeCells(range);
-    const labelCell = sheet.getCell(labelCells[index]);
-    const inputCell = sheet.getCell(start);
-    labelCell.value = label;
-    inputCell.value = value;
-    styleLabel(labelCell);
-    styleInput(inputCell);
-    const endCell = sheet.getCell(end);
-    endCell.border = borders;
-  });
-  [6, 7, 8, 9].forEach((row) => (sheet.getRow(row).height = 28));
-  sheet.getRow(10).height = 28;
-  sheet.getRow(11).height = 28;
-
-  sheet.mergeCells("A12:O12");
-  const intro = sheet.getCell("A12");
-  intro.value = `${document.introductionEn || ""}\n${document.introductionCn || ""}`.trim();
-  styleRequestCell(intro);
-  intro.alignment = { wrapText: true, vertical: "top" };
-  sheet.getRow(12).height = 52;
-
-  sheet.mergeCells("A13:O13");
-  const commercial = sheet.getCell("A13");
-  commercial.value = (document.commercialRequirements || [])
-    .map((row) => `${row.labelEn || row.labelCn}: ${row.value || "To confirm"}`)
-    .join("  |  ");
-  styleRequestCell(commercial);
-  commercial.font = { name: "Arial", size: 9, color: { argb: COLORS.stone } };
-  commercial.alignment = { wrapText: true, vertical: "top" };
-  sheet.getRow(13).height = 42;
-
-  const headers = [
-    "Item No. / 品项编号",
-    "Product / 产品",
-    "Qty / 数量",
-    "Unit / 单位",
-    "Dimensions & tolerance / 尺寸与公差",
-    "Material / 材质",
-    "Finish & hardware / 饰面与五金",
-    "Compliance / 合规",
-    "Supplier unit price / 供应商单价",
-    "Line total / 小计",
-    "Line MOQ / 品项MOQ",
-    "Lead days / 交期天数",
-    "Material confirmed / 材质确认",
-    "Deviation / 偏差说明",
-    "Supplier notes / 供应商备注"
-  ];
-  const headerRow = sheet.getRow(14);
-  headers.forEach((header, index) => {
-    const cell = headerRow.getCell(index + 1);
-    cell.value = header;
-    styleHeader(cell);
-  });
-  headerRow.height = 42;
-
-  const itemStartRow = 15;
-  document.items.forEach((item, index) => {
-    const rowNumber = itemStartRow + index;
-    const row = sheet.getRow(rowNumber);
-    const requestValues = [
-      item.itemNo,
-      [item.nameEn, item.nameCn].filter(Boolean).join(" / "),
-      Number(item.quantity || 0),
-      item.unit || "pcs",
-      [item.dimensions, item.tolerance].filter(Boolean).join(" / "),
-      [item.materialEn, item.materialCn].filter(Boolean).join(" / "),
-      [item.finishColor, item.hardware].filter(Boolean).join(" / "),
-      [item.compliance, item.supplierNotes].filter(Boolean).join(" / ")
-    ];
-    requestValues.forEach((value, cellIndex) => {
-      const cell = row.getCell(cellIndex + 1);
-      cell.value = value;
-      styleRequestCell(cell);
-    });
-    for (let column = 9; column <= 15; column += 1) styleInput(row.getCell(column));
-    row.getCell(10).value = { formula: `IF(I${rowNumber}="","",C${rowNumber}*I${rowNumber})`, result: "" };
-    row.getCell(10).numFmt = "#,##0.00";
-    row.getCell(9).numFmt = "#,##0.00";
-    row.getCell(13).dataValidation = {
-      type: "list",
-      allowBlank: true,
-      formulae: ['"Yes / 是,No / 否,Conditional / 有条件"']
-    };
-    const lines = requestValues.map((value, column) =>
-      String(value ?? "")
-        .split("\n")
-        .reduce((count, line) => {
-          const width = [...line].reduce((sum, character) => sum + (character.codePointAt(0) > 255 ? 2 : 1), 0);
-          return count + Math.max(1, Math.ceil(width / Math.max(8, sheet.columns[column].width - 3)));
-        }, 0)
-    );
-    row.height = Math.min(409, Math.max(58, Math.max(...lines) * 12 + 10));
-  });
-
-  const totalRowNumber = itemStartRow + document.items.length;
-  const totalRow = sheet.getRow(totalRowNumber);
-  sheet.mergeCells(totalRowNumber, 1, totalRowNumber, 8);
-  totalRow.getCell(1).value = "QUOTED GOODS TOTAL / 货品报价总额";
-  totalRow.getCell(1).alignment = { horizontal: "right", vertical: "middle" };
-  totalRow.getCell(1).font = { name: "Arial", size: 10, bold: true, color: { argb: COLORS.paper } };
-  totalRow.getCell(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.walnut } };
-  totalRow.getCell(9).value = "";
-  totalRow.getCell(10).value = {
-    formula: `IF(COUNT(I${itemStartRow}:I${totalRowNumber - 1})=0,"",SUM(J${itemStartRow}:J${totalRowNumber - 1}))`,
-    result: ""
+  const pageSetup = {
+    orientation: "portrait",
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 0,
+    paperSize: 9,
+    margins: { left: 0.28, right: 0.28, top: 0.4, bottom: 0.45, header: 0.2, footer: 0.2 }
   };
-  totalRow.getCell(10).numFmt = "#,##0.00";
-  for (let column = 9; column <= 15; column += 1) {
-    const cell = totalRow.getCell(column);
-    cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.input } };
-    cell.border = borders;
-    cell.font = { name: "Arial", size: 10, bold: column === 10, color: { argb: COLORS.ink } };
+  const sheet = workbook.addWorksheet("RFQ", {
+    views: [{ showGridLines: false }],
+    pageSetup
+  });
+  const lines = workbook.addWorksheet("Quote Lines", {
+    views: [{ state: "frozen", xSplit: 2, ySplit: 2, showGridLines: false }],
+    pageSetup: { ...pageSetup, orientation: "landscape", paperSize: 8, printTitlesRow: "1:2" }
+  });
+  const referenceSheet = workbook.addWorksheet("Product References", {
+    views: [{ showGridLines: false }],
+    pageSetup: { ...pageSetup, printTitlesRow: "1:1" }
+  });
+  for (const tab of [sheet, lines, referenceSheet]) {
+    tab.headerFooter.oddFooter = `&CThe Crafton · ${batch.rfq_code} · v${batch.payload?.version || 1} · &P / &N`;
   }
-  totalRow.height = 28;
-
   const existingResponseKeys = new Set(["unitPrice", "totalPrice", "moq", "leadTime", "validity", "payment"]);
   const additionalResponses = (document.supplierResponseFields || []).filter(
     (field) => !existingResponseKeys.has(field.key)
   );
-  additionalResponses.forEach((field, index) => {
-    const row = totalRowNumber + 2 + index;
-    sheet.mergeCells(row, 1, row, 4);
-    sheet.mergeCells(row, 5, row, 15);
-    const label = sheet.getCell(row, 1);
-    label.value = `${field.labelEn || field.key} / ${field.labelCn || ""}`;
-    styleLabel(label);
-    styleInput(sheet.getCell(row, 5));
-    sheet.getRow(row).height = 32;
-  });
-  if (document.missingInformation?.length) {
-    const row = totalRowNumber + 3 + additionalResponses.length;
-    sheet.mergeCells(row, 1, row, 15);
-    sheet.getCell(row, 1).value = "CLARIFICATIONS / 待确认事项";
-    styleHeader(sheet.getCell(row, 1));
-    document.missingInformation.forEach((warning, index) => {
-      const number = row + index + 1;
-      sheet.mergeCells(number, 1, number, 15);
-      sheet.getCell(number, 1).value = [warning.messageEn, warning.messageCn].filter(Boolean).join("\n");
-      styleRequestCell(sheet.getCell(number, 1));
-      sheet.getRow(number).height = 44;
-    });
-  }
-
-  sheet.autoFilter = { from: { row: 14, column: 1 }, to: { row: totalRowNumber - 1, column: 15 } };
-  sheet.getColumn(3).numFmt = "0";
-  sheet.getColumn(9).numFmt = "#,##0.00";
-  sheet.getColumn(10).numFmt = "#,##0.00";
-  sheet.headerFooter.oddFooter = `The Crafton · ${batch.rfq_code} · &P / &N`;
-
-  const referenceSheet = workbook.addWorksheet("Product References", { views: [{ showGridLines: false }] });
-  referenceSheet.columns = [
-    { width: 4 },
-    { width: 18 },
-    { width: 18 },
-    { width: 22 },
-    { width: 22 },
-    { width: 22 },
-    { width: 22 }
-  ];
-  referenceSheet.mergeCells("A1:G1");
-  referenceSheet.getCell("A1").value = "PRODUCT REFERENCES / 产品参考资料";
-  referenceSheet.getCell("A1").font = { name: "Arial", size: 17, bold: true, color: { argb: COLORS.paper } };
-  referenceSheet.getCell("A1").fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.walnut } };
-  referenceSheet.getRow(1).height = 32;
-
-  if (!references.length) {
-    referenceSheet.mergeCells("A3:G4");
-    referenceSheet.getCell("A3").value = "No reference image is linked to this RFQ. / 此询价单没有关联参考图片。";
-    styleRequestCell(referenceSheet.getCell("A3"));
-  } else {
-    let anchorRow = 3;
-    for (const reference of references) {
-      referenceSheet.getCell(`D${anchorRow}`).value = reference.name || "Reference";
-      referenceSheet.getCell(`D${anchorRow}`).font = {
-        name: "Arial",
-        size: 12,
-        bold: true,
-        color: { argb: COLORS.ink }
-      };
-      referenceSheet.mergeCells(`D${anchorRow}:G${anchorRow}`);
-      referenceSheet.getCell(`D${anchorRow + 1}`).value = reference.note || "";
-      referenceSheet.getCell(`D${anchorRow + 1}`).alignment = { wrapText: true, vertical: "top" };
-      referenceSheet.mergeCells(`D${anchorRow + 1}:G${anchorRow + 4}`);
-      if (isImageReference(reference)) {
-        try {
-          if (!reference.url) throw new Error("No accessible image URL.");
-          const image = await imageAsBase64(reference.url);
-          const imageId = workbook.addImage({ base64: image.base64, extension: image.extension });
-          const scale = image.width && image.height ? Math.min(255 / image.width, 155 / image.height) : 1;
-          referenceSheet.addImage(imageId, {
-            tl: { col: 0.3, row: anchorRow - 0.7 },
-            ext: { width: image.width ? image.width * scale : 255, height: image.height ? image.height * scale : 155 },
-            editAs: "oneCell"
-          });
-          document.items.forEach((item, index) => {
-            if (referencesForItem(item, references).filter(isImageReference)[0] !== reference) return;
-            const rowNumber = itemStartRow + index;
-            const row = sheet.getRow(rowNumber);
-            row.height = Math.max(140, row.height);
-            const thumbnailScale = image.width && image.height ? Math.min(180 / image.width, 110 / image.height) : 1;
-            sheet.addImage(imageId, {
-              tl: { col: 1.08, row: rowNumber - 1 + 58 / ((row.height * 4) / 3) },
-              ext: {
-                width: image.width ? image.width * thumbnailScale : 180,
-                height: image.height ? image.height * thumbnailScale : 110
-              },
-              editAs: "oneCell"
-            });
-          });
-        } catch {
-          throw new Error(
-            `Reference image could not be embedded: ${reference.name}. Refresh and retry. / 参考图片无法嵌入：${reference.name}，请刷新后重试。`
-          );
-        }
-      } else {
-        referenceSheet.mergeCells(`A${anchorRow}:C${anchorRow + 4}`);
-        referenceSheet.getCell(`A${anchorRow}`).value =
-          "Source document — send the original file with this RFQ. / 来源文件，请随 RFQ 一并发送原文件。";
-        styleRequestCell(referenceSheet.getCell(`A${anchorRow}`));
-      }
-      for (let row = anchorRow; row < anchorRow + 7; row += 1) referenceSheet.getRow(row).height = 24;
-      anchorRow += 8;
-    }
-  }
+  writeForm(sheet, { project, document, batch, form }, additionalResponses);
+  const overflow = writeLines(lines, document.items, prepared, form.currency || batch.currency || "USD");
+  writeReferences(referenceSheet, document.items, prepared, overflow);
 
   const metadata = workbook.addWorksheet("_CraftonMeta", { state: "veryHidden" });
   const metaRows = [
-    ["template_version", "crafton-rfq-xlsx-v1"],
+    ["template_version", "crafton-rfq-xlsx-v2"],
     ["project_id", project.id],
     ["rfq_batch_id", batch.id],
     ["rfq_code", batch.rfq_code],
     ["currency", form.currency || batch.currency || "USD"],
     ["document_version", batch.payload?.version || 1],
-    ["item_start_row", itemStartRow],
-    ["item_end_row", totalRowNumber - 1],
-    ["response_start_row", totalRowNumber + 2],
+    ["item_start_row", 3],
+    ["item_end_row", document.items.length + 2],
+    ["response_start_row", 12],
     ["response_keys", JSON.stringify(additionalResponses.map((field) => field.key))],
     ["exported_at", new Date().toISOString()]
   ];
   metadata.addRows(metaRows);
   metadata.columns = [{ width: 24 }, { width: 50 }];
 
-  await sheet.protect("crafton-rfq", {
-    selectLockedCells: true,
-    selectUnlockedCells: true,
-    formatCells: false,
-    formatColumns: false,
-    formatRows: false,
-    insertRows: false,
-    deleteRows: false,
-    sort: false,
-    autoFilter: true
-  });
+  for (const tab of [sheet, lines])
+    await tab.protect("crafton-rfq", {
+      selectLockedCells: true,
+      selectUnlockedCells: true,
+      formatCells: false,
+      formatColumns: false,
+      formatRows: true,
+      insertRows: false,
+      deleteRows: false,
+      sort: false,
+      autoFilter: true
+    });
 
   const buffer = await workbook.xlsx.writeBuffer();
   return {
@@ -623,17 +668,20 @@ export async function parseSupplierRfqWorkbook(file) {
     const key = textOf(row.getCell(1));
     if (key) metadata[key] = valueOf(row.getCell(2));
   });
-  if (metadata.template_version !== "crafton-rfq-xlsx-v1") {
+  const v2 = metadata.template_version === "crafton-rfq-xlsx-v2";
+  if (!v2 && metadata.template_version !== "crafton-rfq-xlsx-v1") {
     return parseGenericSupplierWorkbook(workbook);
   }
 
   const sheet = workbook.getWorksheet("RFQ");
   if (!sheet) throw new Error("The RFQ worksheet is missing.");
-  const itemStartRow = Number(metadata.item_start_row || 15);
-  const itemEndRow = Number(metadata.item_end_row || sheet.rowCount);
+  const lines = v2 ? workbook.getWorksheet("Quote Lines") : sheet;
+  if (!lines) throw new Error("The Quote Lines worksheet is missing. / 缺少逐款报价页。");
+  const itemStartRow = Number(metadata.item_start_row || (v2 ? 3 : 15));
+  const itemEndRow = Number(metadata.item_end_row || lines.rowCount);
   const items = [];
   for (let rowNumber = itemStartRow; rowNumber <= itemEndRow; rowNumber += 1) {
-    const row = sheet.getRow(rowNumber);
+    const row = lines.getRow(rowNumber);
     const itemNo = textOf(row.getCell(1));
     if (!itemNo) continue;
     items.push({

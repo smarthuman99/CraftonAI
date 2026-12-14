@@ -16,15 +16,18 @@ export function referenceStorageLocation(file = {}, supabaseUrl = "") {
 export function isImageReference(file = {}) {
   return (
     /^image\//i.test(file.type || file.mimeType || "") ||
-    /\.(png|jpe?g|webp|avif|gif|heic)(?:[?#]|$)/i.test(file.path || file.url || file.name || "")
+    /^data:image\//i.test(file.url || "") ||
+    [file.path, file.url, file.name].some((value) => /\.(png|jpe?g|webp|avif|gif|heic)(?:[?#]|$)/i.test(value || ""))
   );
 }
 
 // Match by a durable item identifier or an explicitly linked filename, never by
 // array position: source documents and unassigned references may be interleaved.
 export function referencesForItem(item, references = []) {
-  return references.filter((file) =>
-    file.itemNo ? String(file.itemNo) === String(item.itemNo) : (item.referenceFiles || []).includes(file.name)
+  return references.filter(
+    (file) =>
+      !file.projectOnly &&
+      (file.itemNo ? String(file.itemNo) === String(item.itemNo) : (item.referenceFiles || []).includes(file.name))
   );
 }
 

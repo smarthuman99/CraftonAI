@@ -79,10 +79,14 @@ test("RFQ workbook keeps identity metadata and imports supplier prices", async (
   sheet.getCell("H8").value = 35;
   sheet.getCell("M8").value = "30% deposit, 70% before shipment";
   sheet.getCell("B9").value = "Confirmed";
-  sheet.getCell("I15").value = 2480;
-  sheet.getCell("J15").value = { formula: "C15*I15", result: 24800 };
-  sheet.getCell("I16").value = 3250;
-  sheet.getCell("J16").value = { formula: "C16*I16", result: 65000 };
+  const lines = workbook.getWorksheet("Quote Lines");
+  assert.equal(lines.getCell("I3").protection.locked, false);
+  assert.notEqual(lines.getCell("J3").protection?.locked, false);
+  assert.match(lines.getCell("J3").formula, /C3\*I3/);
+  assert.equal(lines.views[0].ySplit, 2);
+  lines.getCell("I3").value = 2480;
+  lines.getCell("I4").value = 3250;
+  lines.getCell("J4").value = { formula: "C4*I4", result: 65000 };
   const returnedBuffer = await workbook.xlsx.writeBuffer();
   const returnedFile = {
     name: "Hansen-Terra-return.xlsx",
@@ -99,6 +103,24 @@ test("RFQ workbook keeps identity metadata and imports supplier prices", async (
   assert.equal(parsed.items[1].lineTotal, 65000);
   assert.equal(parsed.totalAmount, 89800);
   assert.equal(parsed.leadTimeDays, 35);
+});
+
+test("the original single-sheet supplier workbook is still importable", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("RFQ");
+  sheet.getCell("B6").value = "Original supplier";
+  sheet.getRow(15).values = ["SF-101", "Sofa", 10, "sets", null, null, null, null, 325];
+  sheet.getCell("A18").value = "Warranty";
+  sheet.getCell("E18").value = "1 year";
+  workbook.addWorksheet("_CraftonMeta", {state:"veryHidden"}).addRows([
+    ["template_version","crafton-rfq-xlsx-v1"], ["item_start_row",15], ["item_end_row",15],
+    ["response_start_row",18], ["response_keys",'["warranty"]']
+  ]);
+  const parsed = await parseSupplierRfqWorkbook({name:"legacy.xlsx",arrayBuffer:()=>workbook.xlsx.writeBuffer()});
+  assert.equal(parsed.supplierCompany, "Original supplier");
+  assert.equal(parsed.totalAmount, 3250);
+  assert.equal(parsed.items[0].unit, "sets");
+  assert.match(parsed.notes, /1 year/);
 });
 
 test("RFQ importer reads a generic supplier quotation table", async () => {
@@ -185,21 +207,22 @@ test("RFQ export embeds images, preserves clarified identity and units, and prov
   await workbook.xlsx.load(exported.buffer);
   const sheet = workbook.getWorksheet("RFQ");
   assert.equal(sheet.getCell("G4").value, "Verified client");
-  assert.equal(sheet.getCell("D15").value, "sets");
-  assert.equal(sheet.getCell("C15").value, 10);
-  assert.match(sheet.getCell("J16").formula, /COUNT\(I15:I15\)=0/);
-  assert.match(sheet.getCell("A18").value, /Sample cost/);
-  assert.match(sheet.getCell("A19").value, /Tooling/);
-  assert.match(sheet.getCell("A20").value, /Warranty/);
-  assert.equal(sheet.getCell("E18").protection.locked, false);
-  assert.match(sheet.getCell("A23").value, /Crib 5/);
+  const lines = workbook.getWorksheet("Quote Lines");
+  assert.equal(lines.getCell("D3").value, "sets");
+  assert.equal(lines.getCell("C3").value, 10);
+  assert.match(lines.getCell("J4").formula, /COUNT\(I3:I3\)=0/);
+  assert.match(sheet.getCell("A12").value, /Sample cost/);
+  assert.match(sheet.getCell("A13").value, /Tooling/);
+  assert.match(sheet.getCell("A14").value, /Warranty/);
+  assert.equal(sheet.getCell("E12").protection.locked, false);
+  assert.ok(sheet.getColumn(1).values.some(value => /Crib 5/.test(value)));
   assert.equal(workbook.getWorksheet("Product References").getImages().length, 1);
-  assert.equal(sheet.getImages().length, 1);
-  assert.equal(sheet.getImages()[0].range.tl.nativeCol, 1);
-  assert.equal(sheet.getImages()[0].range.tl.nativeRow, 14);
-  assert.ok(sheet.getRow(15).height >= 140);
-  sheet.getCell("E18").value = "Sample USD 100; 7 days";
-  sheet.getCell("E20").value = "24 months";
+  assert.equal(lines.getImages().length, 1);
+  assert.equal(lines.getImages()[0].range.tl.nativeCol, 1);
+  assert.equal(lines.getImages()[0].range.tl.nativeRow, 2);
+  assert.ok(lines.getRow(3).height >= 140);
+  sheet.getCell("E12").value = "Sample USD 100; 7 days";
+  sheet.getCell("E14").value = "24 months";
   const response = await workbook.xlsx.writeBuffer();
   const parsed = await parseSupplierRfqWorkbook({ name: "return.xlsx", arrayBuffer: async () => response });
   assert.match(parsed.notes, /Sample USD 100; 7 days/);
