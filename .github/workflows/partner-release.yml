@@ -1,0 +1,58 @@
+name: Supplier portal release
+on:
+  push:
+    branches: [codex/partner-ip-release]
+    paths: [".github/workflows/partner-release.yml", "scripts/partner-release.sh"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: crafton-production
+  cancel-in-progress: false
+jobs:
+  portal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
+      - name: Verify deployment host
+        env:
+          HOST: ${{ secrets.VPS_IP }}
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -T 12 -t ed25519 -H "$HOST" > ~/.ssh/known_hosts 2>/dev/null
+          ssh-keygen -lf ~/.ssh/known_hosts | grep -qF 'SHA256:YvHFh8T0nbfnvBiHVsSpRRkkWEx2J3JtrlMLmXTrqLs'
+      - name: Check existing routing and certificate options
+        env:
+          HOST: ${{ secrets.VPS_IP }}
+          USERNAME_VPS: ${{ secrets.VPS_USER }}
+        run: |
+          ssh -o BatchMode=yes "$USERNAME_VPS@$HOST" 'bash -s' <<'REMOTE'
+          set -eu
+          test "$(id -u)" = "0"
+          echo "PARTNER preflight"
+          for tool in docker nginx certbot node systemctl python3; do
+            command -v "$tool" >/dev/null && echo "$tool available" || true
+          done
+          node -v
+          echo "Public IPv4 count: $(ip -o -4 addr show scope global | wc -l)"
+          test ! -e /opt/crafton-preview/enabled || echo "Preview enabled"
+          for p in 80 443 8443 9443 8791; do echo "$p: $(ss -ltnp "sport = :$p" | grep -oE '\("[^"]+"' | sort -u | head -2)"; done
+          docker ps --format '{{.Names}} {{.Image}}' | grep -Ei 'traefik|crafton-edge|nginx' || true
+          for name in $(docker ps --format '{{.Names}} {{.Image}}' | awk '/traefik/{print $1}'); do
+            docker inspect "$name" --format='{{range .Args}}{{println .}}{{end}}' | grep -Ei '^--(providers[.]file|entrypoints[.](websecure|web)[.]|certificatesresolvers[.][a-z]+[.]acme[.](httpchallenge|tlschallenge))' || true
+            docker inspect "$name" --format='{{range .Mounts}}{{println .Destination}}{{end}}'
+          done
+          test ! -f /opt/crafton-edge/default.conf || grep -E 'listen |location |return 30|server_name' /opt/crafton-edge/default.conf
+          pid=$(ss -ltnp 'sport = :8787' | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
+          if [ -n "$pid" ]; then
+            root=$(readlink -f "/proc/$pid/cwd")
+            test ! -r "$root/server/.env" || echo "runtime ready"
+          fi
+          echo "PARTNER checked"
+          REMOTE
