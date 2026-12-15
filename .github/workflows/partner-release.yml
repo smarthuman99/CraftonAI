@@ -32,24 +32,22 @@ jobs:
           ssh -o BatchMode=yes "$USERNAME_VPS@$HOST" 'bash -s' <<'REMOTE'
           set -eu
           test "$(id -u)" = "0"
-          echo "PARTNER preflight"
-          for tool in docker nginx certbot node systemctl python3; do
-            command -v "$tool" >/dev/null && echo "$tool available" || true
-          done
-          node -v
-          echo "Public IPv4 count: $(ip -o -4 addr show scope global | wc -l)"
-          test ! -e /opt/crafton-preview/enabled || echo "Preview enabled"
-          for p in 80 443 8443 9443 8791; do echo "$p: $(ss -ltnp "sport = :$p" | grep -oE '\("[^"]+"' | sort -u | head -2)"; done
-          docker ps --format '{{.Names}} {{.Image}}' | grep -Ei 'traefik|crafton-edge|nginx' || true
-          for name in $(docker ps --format '{{.Names}} {{.Image}}' | awk '/traefik/{print $1}'); do
-            docker inspect "$name" --format='{{range .Args}}{{println .}}{{end}}' | grep -Ei '^--(providers[.]file|entrypoints[.](websecure|web)[.]|certificatesresolvers[.][a-z]+[.]acme[.](httpchallenge|tlschallenge))' || true
-            docker inspect "$name" --format='{{range .Mounts}}{{println .Destination}}{{end}}'
-          done
-          test ! -f /opt/crafton-edge/default.conf || grep -E 'listen |location |return 30|server_name' /opt/crafton-edge/default.conf
-          pid=$(ss -ltnp 'sport = :8787' | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
-          if [ -n "$pid" ]; then
-            root=$(readlink -f "/proc/$pid/cwd")
-            test ! -r "$root/server/.env" || echo "runtime ready"
-          fi
+          echo "PARTNER environment"
+          python3 - <<'PY'
+          import ipaddress,json,subprocess
+          addrs=json.loads(subprocess.check_output(["ip","-j","-4","addr"]))
+          print("Global unicast address count:",sum(1 for r in addrs for a in r["addr_info"] if ipaddress.ip_address(a["local"]).is_global))
+          PY
+          f=$(docker inspect traefik --format='{{range .Mounts}}{{if eq .Destination "/etc/traefik/traefik.toml"}}{{.Source}}{{end}}{{end}}')
+          grep -Ei '^[[:space:]]*(\[|address|entrypoint|filename|directory|exposedByDefault)' "$f" | grep -Ei 'web|https?|acme|challenge|provider|:443|:80|filename|directory|exposedByDefault' || true
+          docker inspect crafton-edge --format '{{range $k,$v := .Config.Labels}}{{println $k $v}}{{end}}' | grep -Ei 'routers[.].*(rule |priority |entrypoints )' | sed -E 's/Host\(.+\)/Host(...)/g'
+          docker inspect crafton-edge --format '{{range .Mounts}}{{println .Destination}}{{end}}'
+          docker inspect traefik --format '{{range .NetworkSettings.Networks}}{{println .NetworkID}}{{end}}'|wc -l
+          docker network inspect hostedapps_default --format '{{.Driver}}'
+          if command -v ufw >/dev/null; then ufw status|head -1; fi
+          if command -v firewall-cmd >/dev/null; then firewall-cmd --state || true; fi
+          if command -v iptables >/dev/null; then iptables -S INPUT | head -1; fi
+          grep -nE '^(http|[[:space:]]*include .*(conf.d|sites-enabled))' /etc/nginx/nginx.conf || true
+          docker run --rm certbot/certbot:latest --version
           echo "PARTNER checked"
           REMOTE
