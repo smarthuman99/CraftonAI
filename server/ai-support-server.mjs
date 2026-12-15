@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createAiSupportReply } from "./lib/aiSupportAgent.mjs";
 import { createConciergeService } from "./lib/projectConcierge.mjs";
 import { supabaseConciergeStore } from "./lib/projectConciergeStore.mjs";
+import { publicOrigin, provisionPartners } from "./lib/partnerWorkspace.mjs";
 import { createSupabaseAdmin } from "./lib/supabaseAdmin.mjs";
 import { createRfqDraft } from "./lib/rfqGenerator.mjs";
 import { dispatchRfqEmails, dispatchApprovedWorkbook, getRfqDispatchStatus } from "./lib/rfqDispatch.mjs";
@@ -111,7 +112,11 @@ const server = http.createServer(async (req, res) => {
         result = await createRfqDraft({ context });
       } else if (body.action === "rfq_dispatch_status") {
         await requireCraftonStaff(req);
-        result = getRfqDispatchStatus();
+        result = { ...getRfqDispatchStatus(), partnerOrigin: publicOrigin() };
+      } else if (body.action === "partner_publish") {
+        const { supabase } = await requireCraftonStaff(req);
+        res.setHeader("Cache-Control", "private, no-store");
+        result = await provisionPartners(supabase, body);
       } else if (body.action === "dispatch_rfq" && body.workbookId) {
         const { supabase } = await requireCraftonStaff(req);
         result = await dispatchApprovedWorkbook(supabase, body);

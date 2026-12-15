@@ -290,6 +290,21 @@
 .buy-workspace .buy-tracker > .buy-inline {
   display: flex;
 }
+.buy-workspace .buy-portal-accounts {
+  margin-top: 12px;
+  color: var(--body);
+  font-size: 14px;
+}
+.buy-workspace .buy-portal-accounts summary {
+  cursor: pointer;
+  line-height: 44px;
+}
+.buy-workspace .buy-portal-accounts .buy-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: var(--rule);
+}
 .buy-reply {
   grid-template-columns: minmax(0, 1fr) auto auto;
 }

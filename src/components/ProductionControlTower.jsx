@@ -1,3 +1,4 @@
+import { isPortalInvite } from "../../shared/partnerSpec.mjs";
 import React, { useEffect, useMemo, useState } from "react";
 import { callWorkflowAi } from "./workflowAiClient";
 import { WorkflowDisclosure } from "./WorkflowOverview";
@@ -174,6 +175,8 @@ export default function ProductionControlTower({
   const t = (en, cn) => (zh ? cn : en);
   const selectedQuote = quotes.find((quote) => quote.status === "selected") || null;
   const selectedSupplier = suppliers.find((supplier) => supplier.id === selectedQuote?.supplier_id) || null;
+  const winnerBatch = rfqBatches.find((b) => b.id === selectedQuote?.rfq_batch_id);
+  const portal = isPortalInvite(winnerBatch, selectedSupplier?.id);
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
   const [credentials, setCredentials] = useState(null);
@@ -186,9 +189,11 @@ export default function ProductionControlTower({
   const [drawingUrls, setDrawingUrls] = useState({});
 
   const drawingGate = useMemo(() => {
-    const latestRfq = [...rfqBatches].sort((left, right) =>
-      String(right.created_at || "").localeCompare(String(left.created_at || ""))
-    )[0];
+    const latestRfq = selectedQuote?.rfq_batch_id
+      ? winnerBatch
+      : [...rfqBatches].sort((left, right) =>
+          String(right.created_at || "").localeCompare(String(left.created_at || ""))
+        )[0];
     const document = latestRfq?.payload?.document || latestRfq?.payload || {};
     const items = Array.isArray(document.items) ? document.items : [];
     const revisions = projectFiles
@@ -218,7 +223,7 @@ export default function ProductionControlTower({
       approved: rows.length > 0 && rows.every((row) => row.status === "approved"),
       approvedCount: rows.filter((row) => row.status === "approved").length
     };
-  }, [projectFiles, rfqBatches, selectedSupplier]);
+  }, [projectFiles, rfqBatches, selectedSupplier, winnerBatch, selectedQuote]);
 
   const dashboard = useMemo(() => {
     const selectedTasks = productionUpdates.filter(
@@ -335,8 +340,71 @@ export default function ProductionControlTower({
     };
   }, [drawingGate.revisions, supabaseClient]);
 
+  useEffect(() => {
+    if (!portal || !project?.id || !onChanged || busy || reviewTaskId || drawingReviewId) return;
+    let live = true,
+      checking = false;
+    const check = async () => {
+      if (checking || window.document.hidden) return;
+      checking = true;
+      try {
+        const [{ data: tasks, error }, { data: files, error: filesError }] = await Promise.all([
+          supabaseClient
+            .from("production_updates")
+            .select("id,updated_at")
+            .eq("project_id", project.id)
+            .eq("supplier_id", selectedSupplier.id)
+            .order("created_at", { ascending: false })
+            .limit(100),
+          supabaseClient
+            .from("project_files")
+            .select("id")
+            .eq("project_id", project.id)
+            .eq("file_group", "supplier_shop_drawing")
+            .order("created_at", { ascending: false })
+            .limit(1)
+        ]);
+        if (!live || error || filesError) return;
+        const changed = tasks?.some(
+          (row) => !productionUpdates.some((old) => old.id === row.id && old.updated_at === row.updated_at)
+        );
+        if (changed || (files?.length && !projectFiles.some((f) => f.id === files[0].id))) await onChanged();
+      } finally {
+        checking = false;
+      }
+    };
+    const timer = window.setInterval(check, 30000);
+    window.addEventListener("focus", check);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, [
+    portal,
+    project?.id,
+    selectedSupplier?.id,
+    onChanged,
+    busy,
+    reviewTaskId,
+    drawingReviewId,
+    productionUpdates,
+    projectFiles,
+    supabaseClient
+  ]);
+
   async function createAccess() {
-    if (!selectedSupplier) return;
+    if (
+      !selectedSupplier ||
+      (portal &&
+        !window.confirm(
+          t(
+            "This factory can reuse its quotation login. Reset the password for all its orders?",
+            "工厂可沿用询价时的账号。继续将创建账号或重置该公司全部订单的密码，确认继续？"
+          )
+        ))
+    )
+      return;
     setBusy("account");
     setMessage("");
     setCredentials(null);
@@ -567,10 +635,15 @@ export default function ProductionControlTower({
             <h4>{selectedSupplier?.name || t("No supplier approved in S08", "S08 尚未批准供应商")}</h4>
             <p>
               {selectedSupplier
-                ? `${selectedSupplier.email || selectedSupplier.contact_email || t("Missing contact email", "缺少联系人邮箱")} · ${t(
-                    "This account only receives this factory's approved orders and production tasks.",
-                    "该账号只会收到属于这家工厂的已批准订单和生产任务。"
-                  )}`
+                ? portal
+                  ? t(
+                      "The same company login opens production after selection.",
+                      "沿用询价时的公司名称与密码。中选后自动显示生产任务。"
+                    )
+                  : `${selectedSupplier.email || selectedSupplier.contact_email || t("Missing contact email", "缺少联系人邮箱")} · ${t(
+                      "Only this factory’s approved orders and tasks are visible.",
+                      "该账号只会收到属于这家工厂的已批准订单和生产任务。"
+                    )}`
                 : t(
                     "Approve the winning supplier in menu 02 before releasing production access.",
                     "请先在菜单 02 批准中选供应商，之后才能开通生产工作台。"
@@ -580,7 +653,9 @@ export default function ProductionControlTower({
           <button type="button" disabled={Boolean(busy) || !selectedSupplier} onClick={createAccess}>
             {busy === "account"
               ? t("Creating access...", "正在开通……")
-              : t("Create / reset supplier login", "创建 / 重置供应商账号")}
+              : portal
+                ? t("Reset company password", "重置公司密码")
+                : t("Create / reset supplier login", "创建 / 重置供应商账号")}
           </button>
         </section>
 
@@ -588,13 +663,13 @@ export default function ProductionControlTower({
           <div className="supplier-credentials-once">
             <div>
               <span>{t("SHOW ONCE — STORE SECURELY", "仅本次显示 — 请安全保存")}</span>
-              <strong>{credentials.email}</strong>
+              <strong>{portal ? selectedSupplier?.name : credentials.email}</strong>
               <code>{credentials.temporaryPassword}</code>
             </div>
             <button
               type="button"
               onClick={() =>
-                copyText(`${credentials.email}\n${credentials.temporaryPassword}`)
+                copyText(`${portal ? selectedSupplier?.name : credentials.email}\n${credentials.temporaryPassword}`)
                   .then(() => setMessage(t("Credentials copied.", "登录资料已复制。")))
                   .catch((error) => setMessage(error.message))
               }

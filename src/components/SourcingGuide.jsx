@@ -29,6 +29,7 @@ export default function SourcingGuide({
   pending,
   selected,
   manual,
+  portal,
   comparison,
   loading,
   refresh
@@ -46,11 +47,19 @@ export default function SourcingGuide({
       t("Choose suppliers", "选择供应商"),
       sent === 1
         ? t("Invite one more supplier to compare prices.", "再邀请一家供应商，才有两家报价可比。")
-        : t("Check contact details before sending.", "核对收件邮箱，建议至少选择两家。")
+        : portal
+          ? t("Check company names before publishing.", "核实公司名称，建议至少选择两家。")
+          : t("Check contact details before sending.", "核对收件邮箱，建议至少选择两家。")
     ],
     send: [
-      manual ? t("Review and download", "核对并下载") : t("Review recipients", "核对并发送"),
-      t(`Check ${pending} recipient(s) and the deadline.`, `已选 ${pending} 家，核对邮箱和报价截止时间。`)
+      portal
+        ? t("Review and publish", "核对并发布")
+        : manual
+          ? t("Review and download", "核对并下载")
+          : t("Review recipients", "核对并发送"),
+      portal
+        ? t(`Check ${pending} companies and the deadline.`, `已选 ${pending} 家，核对报价截止时间和供应商版 Excel。`)
+        : t(`Check ${pending} recipient(s) and the deadline.`, `已选 ${pending} 家，核对邮箱和报价截止时间。`)
     ],
     manual: [
       t("Record manual delivery", "登记已发送"),
@@ -58,7 +67,9 @@ export default function SourcingGuide({
     ],
     collect: [
       t("Collect quotes", "回收报价"),
-      t(`Upload Excel replies from ${2 - count} more supplier(s).`, `再上传 ${2 - count} 家的回传表即可比价。`)
+      portal
+        ? t("Waiting for supplier replies.", `再收到 ${2 - count} 家的回传表即可比价。`)
+        : t(`Upload Excel replies from ${2 - count} more supplier(s).`, `再上传 ${2 - count} 家的回传表即可比价。`)
     ],
     compare: [t("Compare quotes", "前往比价"), t("Check totals, lead times and risks.", "核对各家总价、交期与风险。")],
     correct: [
@@ -82,8 +93,12 @@ export default function SourcingGuide({
   const phases = [
     [
       "prepare",
-      t("Send inquiry", "选择与发送"),
-      sent ? t(`${sent} sent`, `已发 ${sent} 家`) : t("Not sent", "未发送"),
+      portal ? t("Invite suppliers", "选择与发布") : t("Send inquiry", "选择与发送"),
+      portal
+        ? t(`${sent} invited`, `已邀请 ${sent} 家`)
+        : sent
+          ? t(`${sent} sent`, `已发 ${sent} 家`)
+          : t("Not sent", "未发送"),
       sent > 0
     ],
     ["collect", t("Collect quotes", "回收报价"), t(`${count} received`, `已收 ${count} 家`), count >= 2],

@@ -32,8 +32,10 @@ export async function createOperationsPlan(context = {}, scope = "all") {
 
 export function buildOperationsPlan(context = {}, scope = "all") {
   const project = context.project || {};
-  const rfq = context.rfqs?.find((row) => row.payload?.document?.items?.length) || context.rfqs?.[0] || {};
   const selectedQuote = context.quotes?.find((row) => row.status === "selected") || null;
+  const rfq = selectedQuote?.rfq_batch_id
+    ? context.rfqs?.find((row) => row.id === selectedQuote.rfq_batch_id)
+    : context.rfqs?.find((row) => row.payload?.document?.items?.length) || context.rfqs?.[0];
   const recommendedQuote = context.quotes?.find((row) => row.payload?.ai_analysis?.recommended) || null;
   const controlQuote = selectedQuote || recommendedQuote;
   const suppliers = new Map((context.suppliers || []).map((supplier) => [supplier.id, supplier]));

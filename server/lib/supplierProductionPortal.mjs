@@ -513,12 +513,17 @@ export function buildProjectProductionAnalysis(tasks = [], options = {}) {
   };
 }
 
-export async function createSupplierPortalAccount({ supabase, supplierId, projectId }) {
+export function supplierLoginEmail(supplier) {
+  return clean(supplier.email || supplier.contact_email || "supplier-" + supplier.id + "@access.invalid").toLowerCase();
+}
+
+export async function createSupplierPortalAccount({ supabase, supplierId, projectId, reuse = false }) {
   if (!supplierId) throw httpError(400, "A supplier ID is required.");
   const supplier = await single(supabase.from("suppliers").select("*").eq("id", supplierId).maybeSingle(), "supplier");
   if (!supplier) throw httpError(404, "Supplier not found.");
-  if (supplier.status && supplier.status !== "active") throw httpError(409, "This supplier is not active.");
-  const email = clean(supplier.email || supplier.contact_email).toLowerCase();
+  if (supplier.is_active === false || (supplier.status && supplier.status !== "active"))
+    throw httpError(409, "This supplier is not active.");
+  const email = supplierLoginEmail(supplier);
   if (!email || !email.includes("@")) {
     throw httpError(400, "Add a valid supplier contact email before creating portal access.");
   }
@@ -537,9 +542,13 @@ export async function createSupplierPortalAccount({ supabase, supplierId, projec
     if (!selectedQuote) throw httpError(409, "Approve this supplier in S08 before creating production access.");
   }
 
-  const { data: usersData, error: usersError } = await supabase.auth.admin.listUsers({ page: 1, perPage: 1000 });
-  if (usersError) throw new Error(`Unable to search supplier accounts: ${usersError.message}`);
-  const users = usersData?.users || [];
+  const users = [];
+  for (let page = 1; ; page++) {
+    const { data, error } = await supabase.auth.admin.listUsers({ page, perPage: 500 });
+    if (error) throw new Error("Unable to search supplier accounts");
+    users.push(...data.users);
+    if (!data.nextPage || !data.users.length) break;
+  }
   const existingByEmail = users.find((entry) => clean(entry.email).toLowerCase() === email);
   const existingBySupplier = users.find(
     (entry) =>
@@ -550,13 +559,27 @@ export async function createSupplierPortalAccount({ supabase, supplierId, projec
     throw httpError(409, "The new email already belongs to another account. Use another supplier email.");
   }
   const existing = existingBySupplier || existingByEmail;
+  if (existing && !existingBySupplier) throw httpError(409, "该邮箱已关联其他账号，请先核对供应商资料。");
+  if (reuse && existingBySupplier) {
+    if (!existingByEmail) throw httpError(409, "登录邮箱已变化，请先重置供应商登录资料。");
+    return {
+      created: false,
+      supplier: { id: supplier.id, name: supplier.name },
+      account: { userId: existing.id, email }
+    };
+  }
   const temporaryPassword = createTemporaryPassword();
   const userMetadata = {
     full_name: supplier.contact_person || supplier.contact_name || supplier.name,
     company: supplier.name,
     account_type: "supplier_factory"
   };
-  const appMetadata = { role: SUPPLIER_ROLE, supplier_id: supplier.id };
+  const appMetadata = {
+    role: SUPPLIER_ROLE,
+    supplier_id: supplier.id,
+    partner_reset: true,
+    partner_epoch: randomBytes(16).toString("hex")
+  };
   let authUser;
   let created = false;
 
@@ -624,7 +647,7 @@ export async function loadSupplierProductionWorkspace({ supabase, user }) {
   const quotes = await many(
     supabase
       .from("supplier_quotes")
-      .select("id,project_id,supplier_id,status,updated_at")
+      .select("id,project_id,supplier_id,status,updated_at,rfq_batch_id")
       .eq("supplier_id", supplier.id)
       .eq("status", "selected"),
     "supplier orders"
@@ -681,7 +704,8 @@ export async function loadSupplierProductionWorkspace({ supabase, user }) {
   const projectsSafe = projects.map((project) => {
     const projectTasks = tasksWithLinks.filter((task) => task.project_id === project.id);
     const projectAnalysis = buildProjectProductionAnalysis(projectTasks);
-    const latestRfq = rfqs.find((rfq) => rfq.project_id === project.id);
+    const awardedBatch = quotes.find((q) => q.project_id === project.id)?.rfq_batch_id;
+    const latestRfq = rfqs.find((rfq) => rfq.project_id === project.id && (!awardedBatch || rfq.id === awardedBatch));
     const projectDrawings = linkedDrawingFiles.filter((file) => file.project_id === project.id);
     const requirements = intakeApprovals.find((approval) => approval.project_id === project.id)?.requirements;
     return {
@@ -733,6 +757,19 @@ export async function loadProjectShopDrawings({ supabase, user, projectId }) {
   return { projectId, files: linked.map((file) => ({ ...file, file_url: file.downloadUrl || file.file_url || "" })) };
 }
 
+async function awardedSpecification(supabase, projectId, selectedQuote, latest) {
+  if (!selectedQuote?.rfq_batch_id || latest?.id === selectedQuote.rfq_batch_id) return latest;
+  return single(
+    supabase
+      .from("rfq_batches")
+      .select("*")
+      .eq("project_id", projectId)
+      .eq("id", selectedQuote.rfq_batch_id)
+      .maybeSingle(),
+    "awarded specification"
+  );
+}
+
 export async function submitSupplierShopDrawing({ supabase, user, body = {} }) {
   const identity = supplierIdentity(user);
   if (!identity) throw httpError(403, "This account is not linked to a supplier factory.");
@@ -746,7 +783,7 @@ export async function submitSupplierShopDrawing({ supabase, user, body = {} }) {
     single(
       supabase
         .from("supplier_quotes")
-        .select("id,supplier_id")
+        .select("id,supplier_id,rfq_batch_id")
         .eq("project_id", projectId)
         .eq("supplier_id", identity.supplierId)
         .eq("status", "selected")
@@ -771,7 +808,7 @@ export async function submitSupplierShopDrawing({ supabase, user, body = {} }) {
   if (!supplier || supplier.status === "inactive") throw httpError(403, "Supplier access is inactive.");
   if (!selectedQuote) throw httpError(403, "This supplier is no longer assigned to the order.");
 
-  const specification = safeRfq(latestRfq);
+  const specification = safeRfq(await awardedSpecification(supabase, projectId, selectedQuote, latestRfq));
   const specificationItem = specification?.items?.find(
     (item) => clean(item.code).toLowerCase() === itemCode.toLowerCase()
   );
@@ -1051,7 +1088,7 @@ export async function approveSupplierProductionPlan({ supabase, user, body = {} 
   const selectedQuote = await single(
     supabase
       .from("supplier_quotes")
-      .select("supplier_id")
+      .select("supplier_id,rfq_batch_id")
       .eq("project_id", projectId)
       .eq("status", "selected")
       .maybeSingle(),
@@ -1082,7 +1119,10 @@ export async function approveSupplierProductionPlan({ supabase, user, body = {} 
       "supplier shop drawings"
     )
   ]);
-  const drawingGate = shopDrawingApprovalGate({ specification: safeRfq(latestRfq), files: drawingFiles });
+  const drawingGate = shopDrawingApprovalGate({
+    specification: safeRfq(await awardedSpecification(supabase, projectId, selectedQuote, latestRfq)),
+    files: drawingFiles.filter((f) => f.payload?.supplier_id === selectedQuote.supplier_id)
+  });
   if (!drawingGate.allowed) {
     const blockers = [...drawingGate.missing, ...drawingGate.pending, ...drawingGate.changesRequired]
       .map((row) => `${row.itemCode} (${row.status})`)
@@ -1374,7 +1414,7 @@ export async function submitSupplierProductionEvidence({ supabase, user, body = 
   const selectedQuote = await single(
     supabase
       .from("supplier_quotes")
-      .select("id")
+      .select("id,rfq_batch_id")
       .eq("project_id", task.project_id)
       .eq("supplier_id", identity.supplierId)
       .eq("status", "selected")
@@ -1398,7 +1438,10 @@ export async function submitSupplierProductionEvidence({ supabase, user, body = 
       "supplier shop drawings"
     )
   ]);
-  const drawingGate = shopDrawingApprovalGate({ specification: safeRfq(latestRfq), files: drawingFiles });
+  const drawingGate = shopDrawingApprovalGate({
+    specification: safeRfq(await awardedSpecification(supabase, task.project_id, selectedQuote, latestRfq)),
+    files: drawingFiles.filter((f) => f.payload?.supplier_id === identity.supplierId)
+  });
   if (!drawingGate.allowed) {
     throw httpError(
       409,
@@ -1605,7 +1648,7 @@ function safeSupplier(supplier) {
   };
 }
 
-function safeRfq(rfq) {
+export function safeRfq(rfq) {
   if (!rfq) return null;
   const document = rfq.payload?.document || rfq.payload || {};
   const items = Array.isArray(document.items) ? document.items : [];
@@ -1762,7 +1805,7 @@ function emptySummary() {
   };
 }
 
-function sortProductionTasks(tasks = []) {
+export function sortProductionTasks(tasks = []) {
   return [...tasks].sort((a, b) => {
     const aIndex = PROCESS_ORDER.indexOf(clean(a.process_name));
     const bIndex = PROCESS_ORDER.indexOf(clean(b.process_name));
@@ -1774,7 +1817,7 @@ function sortProductionTasks(tasks = []) {
   });
 }
 
-function productionFrameworkTasks(tasks = []) {
+export function productionFrameworkTasks(tasks = []) {
   return tasks.filter((task) => {
     const evidence = Array.isArray(task?.evidence) ? task.evidence : [];
     return (

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createRefreshQueue, getVerifiedBrowserUser, WORKFLOW_TABLES } from "../portalPerformance.mjs";
 import { AdminLocalized, adminText } from "../adminI18n";
 import { sentSupplierIds, supplierEmail } from "../../shared/rfqRecipients.mjs";
+import { callWorkflowAi } from "./workflowAiClient";
+import { isPortalInvite } from "../../shared/partnerSpec.mjs";
 import SourcingGuide, { taskPhase } from "./SourcingGuide";
 import {
   canAward,
@@ -203,6 +205,12 @@ export default function AdminWorkflowWorkspace({
       panel?.focus({ preventScroll: true });
     });
   };
+  const [accounts, setAccounts] = useState(null);
+  const [showManualImport, setShowManualImport] = useState(false);
+  useEffect(() => {
+    setAccounts(null);
+    setShowManualImport(false);
+  }, [projectId, flow, authStatus]);
   const [showSupplierDirectory, setShowSupplierDirectory] = useState(false);
 
   const [supplierForm, setSupplierForm] = useState(EMPTY_SUPPLIER_FORM);
@@ -412,11 +420,11 @@ export default function AdminWorkflowWorkspace({
     event.preventDefault();
     runAction(editingSupplierId ? "Supplier details updated in Supabase." : "Supplier saved to Supabase.", async () => {
       const payload = {
-        name: supplierForm.name,
+        name: supplierForm.name.trim(),
         code: supplierForm.code || null,
         categories: valueList(supplierForm.category),
         contact_person: supplierForm.contact_name,
-        email: supplierForm.contact_email,
+        email: supplierForm.contact_email.trim() || null,
         phone: supplierForm.phone,
         address: [supplierForm.country, supplierForm.city].filter(Boolean).join(" / "),
         capabilities: valueList(supplierForm.capabilities),
@@ -1304,6 +1312,11 @@ export default function AdminWorkflowWorkspace({
     ),
     canSelect: sourcingLatestQuotes.some((quote) => canAward(quote, comparison, sourcingBatch))
   });
+  const portalActive = sentIds.some((id) => isPortalInvite(sourcingBatch, id));
+  const portalReturns =
+    portalActive &&
+    sourcingLatestQuotes.length >= 2 &&
+    sourcingLatestQuotes.some((row) => row.payload?.source === "partner");
   const sourcingView = requestedView || taskPhase[task];
   const openSourcing = (view, id = `workflow-sourcing-${view}`) => {
     setShowSupplierDirectory(false);
@@ -1316,7 +1329,94 @@ export default function AdminWorkflowWorkspace({
     openSourcing(taskPhase[task], `buy-${target}`);
   };
   const sourcingBusy = loading || bulkQuoteBusy || quoteImportBusy || comparing || release.busy;
+  useEffect(() => {
+    if (
+      flow !== "sourcing" ||
+      !portalActive ||
+      sourcingBusy ||
+      projectWinner ||
+      activeForm ||
+      !sourcingBatch ||
+      authStatus !== "authenticated"
+    )
+      return;
+    let cancelled = false,
+      checking = false;
+    const check = async () => {
+      if (checking || window.document.hidden) return;
+      checking = true;
+      try {
+        const { data: rows, error } = await supabaseClient
+          .from("supplier_quotes")
+          .select("id,updated_at,rfq_batch_id,supplier_id")
+          .eq("project_id", projectId)
+          .eq("rfq_batch_id", sourcingBatch.id);
+        if (cancelled || error || !rows) return;
+        const latest = latestQuotesForBatch(sourcingBatch, rows);
+        if (
+          latest.length === sourcingLatestQuotes.length &&
+          latest.every((row) =>
+            sourcingLatestQuotes.some((old) => old.id === row.id && old.updated_at === row.updated_at)
+          )
+        )
+          return;
+        setCandidateId("");
+        await loadData();
+        onProjectChanged?.();
+      } finally {
+        checking = false;
+      }
+    };
+    const interval = window.setInterval(check, 30000);
+    window.addEventListener("focus", check);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", check);
+    };
+  }, [
+    flow,
+    portalActive,
+    sourcingBusy,
+    projectWinner,
+    activeForm,
+    authStatus,
+    projectId,
+    sourcingBatch,
+    sourcingLatestQuotes,
+    loadData,
+    supabaseClient
+  ]);
+  const resetAccount = async (supplier) => {
+    if (
+      !window.confirm(
+        t(
+          "Reset this company's password for all orders?",
+          "重置 " + supplier.name + " 的登录密码？这将使该公司所有项目的旧密码失效。"
+        )
+      )
+    )
+      return;
+    setLoading(true);
+    try {
+      const result = await callWorkflowAi(supabaseClient, {
+        action: "partner_publish",
+        projectId,
+        rfqBatchId: sourcingBatch.id,
+        supplierIds: [supplier.id],
+        reset: true
+      });
+      setAccounts(result);
+      focusSourcing("partner-access");
+    } catch (error) {
+      setMessage(error.message);
+    } finally {
+      setLoading(false);
+    }
+  };
   const changeSourcingBatch = (id) => {
+    setAccounts(null);
+    setShowManualImport(false);
     setRequestedBatch(id);
     setSourcingView("");
     setCandidateId("");
@@ -1372,9 +1472,15 @@ export default function AdminWorkflowWorkspace({
 
   if (flow === "sourcing") {
     const records = data.project_files.filter((file) =>
-      ["rfq_document", "rfq_dispatch", "rfq_excel", "rfq_pdf", "supplier_quote", "quote_analysis"].includes(
-        file.file_group
-      )
+      [
+        "rfq_document",
+        "rfq_dispatch",
+        "rfq_partner",
+        "rfq_excel",
+        "rfq_pdf",
+        "supplier_quote",
+        "quote_analysis"
+      ].includes(file.file_group)
     );
     return localize(
       <div className="admin-ops-workspace sourcing-next-workspace workflow-next-workspace buy-workspace">
@@ -1400,11 +1506,50 @@ export default function AdminWorkflowWorkspace({
               count={sourcingResponseCount}
               selected={selectedQuote}
               manual={release.manual}
+              portal={release.portal || portalActive}
               comparison={comparison}
               loading={sourcingBusy}
               refresh={() => loadData()}
             />
 
+            {accounts && (
+              <section className="buy-order" id="partner-access" tabIndex={-1}>
+                <strong>{t("Supplier access", "供应商登录资料")}</strong>
+                <p>
+                  {t(
+                    "Share the address privately. New passwords are displayed once. Existing logins are unchanged.",
+                    "请分别告知各家公司网址和自己的登录资料。临时密码仅本次显示，首次登录需要修改。"
+                  )}
+                </p>
+                <code>{accounts.origin}</code>
+                {accounts.accounts.map((account) => (
+                  <div className="buy-inline" key={account.id}>
+                    <b>{account.name}</b>
+                    <code>{account.temporaryPassword || t("Existing password", "沿用原密码")}</code>
+                    <button
+                      type="button"
+                      className="buy-secondary"
+                      onClick={async (e) => {
+                        const button = e.currentTarget;
+                        try {
+                          await window.navigator.clipboard.writeText(
+                            [accounts.origin, account.name, account.temporaryPassword].filter(Boolean).join("\n")
+                          );
+                          button.textContent = t("Copied", "已复制");
+                        } catch {
+                          setMessage(t("Copy manually.", "请手动复制。"));
+                        }
+                      }}
+                    >
+                      {t("Copy these details", "复制这家资料")}
+                    </button>
+                  </div>
+                ))}
+                <button type="button" className="buy-primary" onClick={() => setAccounts(null)}>
+                  {t("Dismiss", "已保存，隐藏登录资料")}
+                </button>
+              </section>
+            )}
             <div className="admin-ops-grid sourcing-next-grid">
               <StageSection
                 stage="SUPPLIERS"
@@ -1446,12 +1591,14 @@ export default function AdminWorkflowWorkspace({
                           {editingSupplierId ? t("EDIT SUPPLIER", "修改供应商资料") : t("NEW SUPPLIER", "新增供应商")}
                         </span>
                         <strong>
-                          {editingSupplierId
-                            ? t(
-                                "Update the factory contact and portal login email",
-                                "修改工厂联系人及生产工作台登录邮箱"
-                              )
-                            : t("Create a reusable supplier record", "建立可重复使用的供应商资料")}
+                          {release.portal
+                            ? t("Use a unique company name for login.", "用唯一的公司全称登录工作台。")
+                            : editingSupplierId
+                              ? t(
+                                  "Update the factory contact and portal login email",
+                                  "修改工厂联系人及生产工作台登录邮箱"
+                                )
+                              : t("Create a reusable supplier record", "建立可重复使用的供应商资料")}
                         </strong>
                       </div>
                       {editingSupplierId && (
@@ -1492,10 +1639,10 @@ export default function AdminWorkflowWorkspace({
                         onChange={(e) => setSupplierForm({ ...supplierForm, contact_name: e.target.value })}
                       />
                     </Field>
-                    <Field label="Email">
+                    <Field label={release.portal ? t("Email (optional)", "邮箱（选填）") : "Email"}>
                       <input
                         type="email"
-                        required
+                        required={!release.portal}
                         value={supplierForm.contact_email}
                         onChange={(e) => setSupplierForm({ ...supplierForm, contact_email: e.target.value })}
                       />
@@ -1600,10 +1747,17 @@ export default function AdminWorkflowWorkspace({
                 panelId="workflow-sourcing-prepare"
                 tabId="workflow-sourcing-tab-prepare"
                 title={t("Suppliers and inquiry", "供应商与询价单")}
-                description={t(
-                  "Only checked recipients will receive this inquiry.",
-                  "请核实供应商和邮箱，只向勾选的收件人发送。"
-                )}
+                description={
+                  release.portal
+                    ? t(
+                        "Only invited companies can view the inquiry.",
+                        "核实公司名称后发布，只有受邀公司能查看询价单。"
+                      )
+                    : t(
+                        "Only checked recipients will receive this inquiry.",
+                        "请核实供应商和邮箱，只向勾选的收件人发送。"
+                      )
+                }
                 actions={
                   <button
                     type="button"
@@ -1632,7 +1786,8 @@ export default function AdminWorkflowWorkspace({
                     replyIds={replyIds}
                     locked={Boolean(projectWinner)}
                     onProgress={setRelease}
-                    onSent={() => openSourcing("collect", "buy-collect")}
+                    onAccounts={setAccounts}
+                    onSent={(viaPortal) => openSourcing("collect", viaPortal ? "partner-access" : "buy-collect")}
                     lang={lang}
                     project={project}
                     supabaseClient={supabaseClient}
@@ -1651,10 +1806,14 @@ export default function AdminWorkflowWorkspace({
                 panelId="workflow-sourcing-collect"
                 tabId="workflow-sourcing-tab-collect"
                 title={t("Supplier replies", "回收供应商报价")}
-                description={t(
-                  "Upload returned Excel files together. Comparison starts after two suppliers reply.",
-                  "可一次上传多份 Excel。收到两家报价后自动比价。"
-                )}
+                description={
+                  portalActive
+                    ? t("Comparison starts after two companies reply.", "收到两家报价后自动比价。")
+                    : t(
+                        "Upload returned Excel files together. Comparison starts after two suppliers reply.",
+                        "可一次上传多份 Excel。收到两家报价后自动比价。"
+                      )
+                }
                 wide
                 hidden={sourcingView !== "collect" || showSupplierDirectory}
                 className="sourcing-next-panel sourcing-next-collect-panel"
@@ -1662,17 +1821,42 @@ export default function AdminWorkflowWorkspace({
                 {!trackedIds.length && !projectWinner && (
                   <div className="buy-inline">
                     <span>
-                      {t("Send the inquiry or record manual delivery first.", "请先发送询价单，已自行发信的请先登记。")}
+                      {release.portal
+                        ? t("Publish the inquiry first.", "请先选择供应商并发布询价。")
+                        : t(
+                            "Send the inquiry or record manual delivery first.",
+                            "请先发送询价单，已自行发信的请先登记。"
+                          )}
                     </span>
                     <button type="button" className="buy-secondary" onClick={() => openSourcing("prepare")}>
-                      {t("Go to inquiry", "前往发送询价")}
+                      {release.portal ? t("Publish inquiry", "前往发布询价") : t("Go to inquiry", "前往发送询价")}
                     </button>
                   </div>
                 )}
                 {!!trackedIds.length && (
                   <>
-                    {!projectWinner && (
-                      <section className="bulk-quote-intake" id="buy-collect" tabIndex={-1}>
+                    {!projectWinner && portalActive && (
+                      <div className="buy-inline" id="buy-collect" tabIndex={-1}>
+                        <span>
+                          {t("Portal replies appear here automatically.", "供应商提交后，报价会自动显示在下方。")}
+                        </span>
+                        <button
+                          type="button"
+                          className="buy-link"
+                          onClick={() => setShowManualImport(!showManualImport)}
+                        >
+                          {showManualImport
+                            ? t("Hide manual import", "收起补录")
+                            : t("Import an Excel file", "补录其他报价")}
+                        </button>
+                      </div>
+                    )}
+                    {!projectWinner && (!portalActive || showManualImport) && (
+                      <section
+                        className="bulk-quote-intake"
+                        id={portalActive ? undefined : "buy-collect"}
+                        tabIndex={-1}
+                      >
                         <label
                           className={
                             canCollect && !sourcingBusy ? "bulk-quote-dropzone" : "bulk-quote-dropzone disabled"
@@ -1736,7 +1920,30 @@ export default function AdminWorkflowWorkspace({
                           <div className="buy-reply" key={supplier.id}>
                             <span>
                               <strong>{supplier.name}</strong>
-                              <small>{supplierEmail(supplier)}</small>
+                              <small>
+                                {isPortalInvite(sourcingBatch, supplier.id)
+                                  ? quote?.payload?.source === "partner"
+                                    ? t("Portal reply", "工作台回传") + " · " + shortDate(quote.received_at)
+                                    : t("Portal invitation", "已开放工作台")
+                                  : supplierEmail(supplier)}
+                              </small>
+                              {quote?.payload?.source === "partner" &&
+                                quote.payload.supplier_quote_file?.storage_path && (
+                                  <button
+                                    type="button"
+                                    className="buy-link"
+                                    onClick={() =>
+                                      reopenRfqFile({
+                                        id: quote.id,
+                                        file_name: quote.payload.supplier_quote_file.file_name,
+                                        file_path: quote.payload.supplier_quote_file.storage_path,
+                                        payload: quote.payload.supplier_quote_file
+                                      })
+                                    }
+                                  >
+                                    {t("Download original", "下载回传原表")}
+                                  </button>
+                                )}
                             </span>
                             <span>
                               {quote
@@ -1745,21 +1952,48 @@ export default function AdminWorkflowWorkspace({
                                   ? t("Overdue", "已逾期")
                                   : t("Awaiting reply", "待回传")}
                             </span>
-                            {!projectWinner && (
-                              <button
-                                type="button"
-                                className="buy-secondary"
-                                disabled={sourcingBusy}
-                                aria-label={t(`Review ${supplier.name}`, `复核 ${supplier.name}`)}
-                                onClick={() => openQuoteForm(sourcingBatch.id, supplier.id)}
-                              >
-                                {quote ? t("Review", "复核") : t("Import", "单独导入")}
-                              </button>
-                            )}
+                            {!projectWinner &&
+                              (quote || !isPortalInvite(sourcingBatch, supplier.id) || showManualImport) && (
+                                <button
+                                  type="button"
+                                  className="buy-secondary"
+                                  disabled={sourcingBusy}
+                                  aria-label={t(`Review ${supplier.name}`, `复核 ${supplier.name}`)}
+                                  onClick={() => openQuoteForm(sourcingBatch.id, supplier.id)}
+                                >
+                                  {quote ? t("Review", "复核") : t("Import", "单独导入")}
+                                </button>
+                              )}
                           </div>
                         );
                       })}
                     </div>
+                    {portalActive && !projectWinner && (
+                      <details className="buy-portal-accounts">
+                        <summary>{t("Manage workspace logins", "管理工作台账号")}</summary>
+                        <p>
+                          {t(
+                            "Reset only if a supplier has lost access. This affects every order for that company.",
+                            "仅在供应商忘记密码时重置。重置会影响这家公司的所有订单。"
+                          )}
+                        </p>
+                        {invitedSuppliers
+                          .filter((s) => isPortalInvite(sourcingBatch, s.id))
+                          .map((supplier) => (
+                            <div className="buy-inline" key={supplier.id}>
+                              <strong>{supplier.name}</strong>
+                              <button
+                                type="button"
+                                className="buy-link"
+                                disabled={sourcingBusy}
+                                onClick={() => resetAccount(supplier)}
+                              >
+                                {t("Reset password", "重置登录密码")}
+                              </button>
+                            </div>
+                          ))}
+                      </details>
+                    )}
                     {activeForm === "quote" && !projectWinner && (
                       <form id="buy-revise" tabIndex={-1} className="admin-ops-form" onSubmit={submitQuote}>
                         <strong className="wide">
@@ -2002,7 +2236,14 @@ export default function AdminWorkflowWorkspace({
                     batchQuotes={sourcingLatestQuotes}
                     result={comparison}
                     projectFiles={data.project_files}
-                    autoAnalyzeToken={quoteAutoAnalyzeToken}
+                    autoAnalyzeToken={
+                      portalReturns
+                        ? `${sourcingBatch.id}:${sourcingLatestQuotes
+                            .map((row) => row.id + "-" + row.received_at)
+                            .sort()
+                            .join(",")}`
+                        : quoteAutoAnalyzeToken
+                    }
                     onChanged={loadData}
                     candidateId={candidateId}
                     onCandidate={setCandidateId}
@@ -2032,11 +2273,12 @@ export default function AdminWorkflowWorkspace({
                       <span>{String(file.file_group || "FILE").replaceAll("_", " ")}</span>
                       <strong>{file.file_name || "-"}</strong>
                       <small>{shortDate(file.created_at)}</small>
-                      {file.file_path && ["rfq_excel", "rfq_pdf", "supplier_quote"].includes(file.file_group) && (
-                        <button type="button" disabled={Boolean(openingRfqFile)} onClick={() => reopenRfqFile(file)}>
-                          {t("Download", "下载文件")}
-                        </button>
-                      )}
+                      {file.file_path &&
+                        ["rfq_excel", "rfq_partner", "rfq_pdf", "supplier_quote"].includes(file.file_group) && (
+                          <button type="button" disabled={Boolean(openingRfqFile)} onClick={() => reopenRfqFile(file)}>
+                            {t("Download", "下载文件")}
+                          </button>
+                        )}
                     </div>
                   ))}
                   {!records.length && <Empty>{t("No sourcing records yet.", "当前还没有采购文件记录。")}</Empty>}

@@ -6,6 +6,7 @@ import { isImageReference, resolveRfqReference } from "../../shared/rfqReference
 import { isUnconfirmed, rfqReviewWarnings } from "../../shared/rfqValidation.mjs";
 import { commercialField, quotationDue } from "../../shared/rfqPresentation.mjs";
 
+import { portalAccountEligible } from "../../shared/partnerSpec.mjs";
 import { canInvite, supplierEmail } from "../../shared/rfqRecipients.mjs";
 import { callWorkflowAi } from "./workflowAiClient.js";
 
@@ -55,6 +56,7 @@ export default function AiRfqWorkspace({
   locked,
   onProgress,
   onSent,
+  onAccounts,
   projectFiles = [],
   intakeFiles = [],
   intakeJobs = [],
@@ -120,9 +122,15 @@ export default function AiRfqWorkspace({
       ...currentProjectFiles
         .filter(
           (file) =>
-            !["rfq_document", "rfq_dispatch", "rfq_excel", "rfq_pdf", "supplier_quote", "quote_analysis"].includes(
-              file.file_group
-            )
+            ![
+              "rfq_document",
+              "rfq_dispatch",
+              "rfq_partner",
+              "rfq_excel",
+              "rfq_pdf",
+              "supplier_quote",
+              "quote_analysis"
+            ].includes(file.file_group)
         )
         .map((file) => ({
           id: file.id,
@@ -139,11 +147,14 @@ export default function AiRfqWorkspace({
     return rows.filter((file) => file.name && !seen.has(file.name) && seen.add(file.name));
   }, [currentIntakeFiles, currentProjectFiles]);
 
+  const [useMailbox, setUseMailbox] = useState(false);
+  const portal = Boolean(dispatchService?.partnerOrigin && !useMailbox);
+  const eligible = portal ? portalAccountEligible : canInvite;
   const sent = new Set([...sentIds, ...replyIds]);
   const frozen = Boolean(sent.size || locked || unrecorded);
-  const selectedSuppliers = suppliers.filter((s) => form.supplierIds.includes(s.id) && !sent.has(s.id) && canInvite(s));
+  const selectedSuppliers = suppliers.filter((s) => form.supplierIds.includes(s.id) && !sent.has(s.id) && eligible(s));
   const recipientIds = selectedSuppliers.map((s) => s.id);
-  const available = suppliers.filter((s) => !sent.has(s.id) && canInvite(s));
+  const available = suppliers.filter((s) => !sent.has(s.id) && eligible(s));
   const filtered = available.filter((s) =>
     [s.name, s.code, supplierEmail(s), ...(s.capabilities || [])]
       .join(" ")
@@ -151,7 +162,7 @@ export default function AiRfqWorkspace({
       .includes(search.trim().toLowerCase())
   );
   const highWarnings = reviewWarnings.filter((warning) => warning.severity === "high").length;
-  const direct = dispatchService?.configured && dispatchService.workbook && !manual;
+  const direct = !portal && dispatchService?.configured && dispatchService.workbook && !manual;
   const currentExcel =
     status !== "draft" &&
     currentProjectFiles.find(
@@ -162,19 +173,28 @@ export default function AiRfqWorkspace({
         Number(file.payload?.document_version) === Number(batch.payload?.version)
     );
   const duplicateEmail =
-    new Set(selectedSuppliers.map((s) => supplierEmail(s).toLowerCase())).size !== recipientIds.length;
-  const manualReady = Boolean(!direct && currentExcel && recipientIds.length);
-  const tooMany = direct && recipientIds.length > 20;
+    new Set(selectedSuppliers.map((s) => (supplierEmail(s) || s.id).toLowerCase())).size !== recipientIds.length;
+  const partnerSheet =
+    status !== "draft" &&
+    currentProjectFiles.find(
+      (file) =>
+        file.file_group === "rfq_partner" &&
+        file.payload?.rfq_batch_id === batch.id &&
+        Number(file.payload?.document_version) === Number(batch.payload.version)
+    );
+  const manualReady = Boolean(!direct && !portal && currentExcel && recipientIds.length);
+  const tooMany = (direct || portal) && recipientIds.length > 20;
   const expired = !manualReady && form.dueAt && Date.parse(form.dueAt) < Date.now();
   useEffect(() => {
     onProgress({
       batchId: batch.id,
       pending: document ? recipientIds.length : 0,
       manualReady,
-      manual: !direct,
+      manual: !direct && !portal,
+      portal,
       busy: Boolean(busy)
     });
-  }, [batch.id, document, recipientIds.length, direct, manualReady, busy, onProgress]);
+  }, [batch.id, document, recipientIds.length, direct, portal, manualReady, busy, onProgress]);
   useEffect(() => {
     if (document || autoUpgradeRef.current || frozen) return;
     autoUpgradeRef.current = true;
@@ -422,12 +442,12 @@ export default function AiRfqWorkspace({
   }
 
   async function exportFile(target, group) {
-    const build = group === "rfq_excel" ? buildRfqWorkbook : buildRfqPdf;
+    const build = group === "rfq_pdf" ? buildRfqPdf : buildRfqWorkbook;
     const exported = await build({
       project,
       batch: target,
       document: { ...document, missingInformation: reviewWarnings },
-      form,
+      form: { ...form, partner: group === "rfq_partner" },
       references: await exportReferences()
     });
     const hash = await sha256Buffer(exported.buffer);
@@ -442,7 +462,7 @@ export default function AiRfqWorkspace({
     });
   }
 
-  async function recordDelivery({ target, receipt }) {
+  async function recordDelivery({ target, receipt, accounts }) {
     const prior = target.payload?.dispatch?.recipients || sentIds.map((supplierId) => ({ supplierId, status: "sent" }));
     const recipients = [...prior.filter((row) => !row.status || row.status === "sent"), ...receipt.recipients];
     const ids = [...new Set(recipients.map((r) => r.supplierId))];
@@ -463,6 +483,7 @@ export default function AiRfqWorkspace({
       .select()
       .single();
     if (error) throw error;
+    if (accounts) onAccounts(accounts);
     setUnrecorded(null);
     setStatus("sent");
     const hash = await sha256(receipt);
@@ -486,22 +507,27 @@ export default function AiRfqWorkspace({
 
   async function execute(action) {
     if (busy || !document) return;
-    const release = ["send", "excel", "manual"].includes(action);
+    const release = ["send", "excel", "manual", "publish"].includes(action);
     if (release) {
       if (!recipientIds.length || duplicateEmail || locked) return;
-      const recipients = selectedSuppliers.map((s) => `${s.name} <${supplierEmail(s)}>`).join("\n");
+      const recipients = selectedSuppliers.map((s) => (portal ? s.name : `${s.name} <${supplierEmail(s)}>`)).join("\n");
       const prompt =
-        action === "send"
-          ? t("Send the Excel inquiry separately to these contacts?", "确认将询价 Excel 分别发送给以下供应商？")
-          : action === "manual"
-            ? t(
-                "Already sent this Excel file to all listed recipients? This only records delivery.",
-                "已通过自己的邮箱逐一发给以下供应商？此次只登记发送记录。"
-              )
-            : t(
-                "Approve and download the inquiry? No email will be sent.",
-                "确认放行并下载询价单？此操作不会发送邮件。"
-              );
+        action === "publish"
+          ? t(
+              "Open the order for the selected companies? Check that text and images do not reveal the buyer. New accounts are created once. No email will be sent.",
+              "确认向这些公司开放询价？请确认图片与明细不含客户或平台标识。首次发布会开通账号，不会发送邮件。"
+            )
+          : action === "send"
+            ? t("Send the Excel inquiry separately to these contacts?", "确认将询价 Excel 分别发送给以下供应商？")
+            : action === "manual"
+              ? t(
+                  "Already sent this Excel file to all listed recipients? This only records delivery.",
+                  "已通过自己的邮箱逐一发给以下供应商？此次只登记发送记录。"
+                )
+              : t(
+                  "Approve and download the inquiry? No email will be sent.",
+                  "确认放行并下载询价单？此操作不会发送邮件。"
+                );
       const warning = highWarnings
         ? t(`High-priority warnings: ${highWarnings}`, `有 ${highWarnings} 项重要提示，请确认已核对。 `)
         : "";
@@ -518,7 +544,26 @@ export default function AiRfqWorkspace({
     setMessage("");
     let delivered = false;
     try {
-      if (action === "save") {
+      if (action === "preview") {
+        if (partnerSheet)
+          downloadRfqBlob(await readArchivedRfqFile(supabaseClient, partnerSheet), partnerSheet.file_name);
+        else {
+          const draft = {
+            ...batch,
+            status: "approved",
+            payload: { ...batch.payload, version: Number(batch.payload?.version || 0) + (status === "draft" ? 1 : 0) }
+          };
+          const copy = await buildRfqWorkbook({
+            project,
+            batch: draft,
+            document,
+            form: { ...form, partner: true },
+            references: await exportReferences()
+          });
+          downloadRfqBlob(new window.Blob([copy.buffer], { type: copy.mimeType }), copy.fileName);
+        }
+        return;
+      } else if (action === "save") {
         await persist("draft");
         setMessage(t("Changes saved.", "修改已保存。"));
       } else if (action === "pdf") {
@@ -529,7 +574,33 @@ export default function AiRfqWorkspace({
         await recordDelivery(unrecorded);
       } else {
         const target = status === "draft" && !frozen ? await persist("approved") : batch;
-        if (action === "copy") {
+        if (action === "publish") {
+          const file = partnerSheet || (await exportFile(target, "rfq_partner")).file;
+          const accounts = await post({
+            action: "partner_publish",
+            projectId: project.id,
+            rfqBatchId: target.id,
+            version: target.payload.version,
+            workbookId: file.id,
+            supplierIds: recipientIds
+          });
+          const receipt = {
+            method: "portal",
+            sentAt: new Date().toISOString(),
+            workbookId: file.id,
+            recipients: recipientIds.map((supplierId) => ({
+              supplierId,
+              status: "sent",
+              method: "portal",
+              version: target.payload.version,
+              workbookId: file.id
+            }))
+          };
+          const record = { target, receipt, accounts };
+          setUnrecorded(record);
+          await recordDelivery(record);
+          delivered = true;
+        } else if (action === "copy") {
           if (currentExcel)
             downloadRfqBlob(await readArchivedRfqFile(supabaseClient, currentExcel), currentExcel.file_name);
           else {
@@ -608,11 +679,16 @@ export default function AiRfqWorkspace({
         }
       }
       await onChanged();
-      if (delivered) onSent();
+      if (delivered) onSent(portal);
     } catch (error) {
       setMessage(
         (delivered
-          ? t("Email sent. Check the delivery record before retrying. ", "邮件已发出，请核对登记记录，避免重复发送。 ")
+          ? portal
+            ? t("Check the invitation status before retrying. ", "请核对工作台的发布记录后再重试。 ")
+            : t(
+                "Email sent. Check the delivery record before retrying. ",
+                "邮件已发出，请核对登记记录，避免重复发送。 "
+              )
           : "") + (error.message || String(error))
       );
       await onChanged();
@@ -626,10 +702,10 @@ export default function AiRfqWorkspace({
         {sentIds.length > 0 && (
           <div className="buy-inline">
             <span>
-              {t("Sent to", "已发送给")}{" "}
+              {portal ? t("Invited", "已邀请") : t("Sent to", "已发送给")}{" "}
               {sentIds.map((id) => suppliers.find((s) => s.id === id)?.name || id).join("、")}
             </span>
-            {document && (
+            {document && !portal && (
               <button className="buy-secondary" type="button" disabled={Boolean(busy)} onClick={() => execute("copy")}>
                 {t("Download Excel", "下载 Excel")}
               </button>
@@ -688,9 +764,11 @@ export default function AiRfqWorkspace({
                 </p>
               )}
             </div>
-            {suppliers.some((s) => !sent.has(s.id) && !canInvite(s)) && (
+            {suppliers.some((s) => !sent.has(s.id) && !eligible(s)) && (
               <small>
-                {t("Inactive, unverified or invalid contacts are hidden.", "已隐藏停用、未核实或邮箱无效的联系人。")}
+                {portal
+                  ? t("Inactive or unverified companies are hidden.", "已隐藏停用或未核实的供应商。")
+                  : t("Inactive, unverified or invalid contacts are hidden.", "已隐藏停用、未核实或邮箱无效的联系人。")}
               </small>
             )}
           </>
@@ -735,22 +813,37 @@ export default function AiRfqWorkspace({
           </div>
           <div className="buy-inline">
             <span>
-              {direct
+              {portal
                 ? t(
-                    "Each supplier receives a separate email with the Excel workbook.",
-                    "系统会分别发信，每家收到同一份可填写的 Excel。"
+                    "Publish to each company’s private workspace. First-time passwords appear once.",
+                    "发布到各家独立工作台。首次开通后显示一次初始密码，后续沿用原账号。"
                   )
-                : manualReady
+                : direct
                   ? t(
-                      "Downloaded. Email separately, then record delivery.",
-                      "已备好 Excel。请分别发给所选供应商，发完后在此登记。"
+                      "Each supplier receives a separate email with the Excel workbook.",
+                      "系统会分别发信，每家收到同一份可填写的 Excel。"
                     )
-                  : t(
-                      "Send the Excel from your mailbox, then record delivery.",
-                      "请下载 Excel，用自己的邮箱分别发送，再登记已发。"
-                    )}
+                  : manualReady
+                    ? t(
+                        "Downloaded. Email separately, then record delivery.",
+                        "已备好 Excel。请分别发给所选供应商，发完后在此登记。"
+                      )
+                    : t(
+                        "Send the Excel from your mailbox, then record delivery.",
+                        "请下载 Excel，用自己的邮箱分别发送，再登记已发。"
+                      )}
             </span>
-            {dispatchService?.configured && dispatchService.workbook && (
+            {dispatchService?.partnerOrigin && (
+              <button
+                type="button"
+                className="buy-link"
+                disabled={Boolean(busy || unrecorded)}
+                onClick={() => setUseMailbox(!useMailbox)}
+              >
+                {portal ? t("Use email instead", "改用邮件询价") : t("Use supplier workspace", "改用供应商工作台")}
+              </button>
+            )}
+            {!portal && dispatchService?.configured && dispatchService.workbook && (
               <button
                 className="buy-link"
                 type="button"
@@ -763,7 +856,8 @@ export default function AiRfqWorkspace({
           </div>
           {recipientIds.length > 0 && (
             <span className="buy-recipients">
-              {t("Recipients", "收件人")} · {selectedSuppliers.map((s) => s.name).join("、")}
+              {portal ? t("Companies", "发布给") : t("Recipients", "收件人")} ·{" "}
+              {selectedSuppliers.map((s) => s.name).join("、")}
             </span>
           )}
           {tooMany && (
@@ -771,8 +865,8 @@ export default function AiRfqWorkspace({
               {t("Send to at most 20 recipients at a time.", "系统每次最多发送给 20 家，请分批发送。")}
             </span>
           )}
-          {expired && !frozen && (
-            <span role="alert">{t("Choose a future deadline.", "报价截止时间已过，请调整后发送。")}</span>
+          {expired && (!frozen || portal) && (
+            <span role="alert">{t("Choose a future deadline.", "报价截止时间已过，请检查当前询价批次。")}</span>
           )}
           {duplicateEmail && (
             <span role="alert">
@@ -793,6 +887,11 @@ export default function AiRfqWorkspace({
             </span>
           )}
           <div className="buy-tools">
+            {portal && !unrecorded && (
+              <button type="button" className="buy-secondary" disabled={!!busy} onClick={() => execute("preview")}>
+                {t("Preview supplier Excel", "预览供应商版 Excel")}
+              </button>
+            )}
             {unrecorded ? (
               <button type="button" className="buy-primary" disabled={Boolean(busy)} onClick={() => execute("retry")}>
                 {t("Retry recording only", "仅重试登记")}
@@ -817,20 +916,22 @@ export default function AiRfqWorkspace({
                     !dispatchService ||
                     duplicateEmail ||
                     tooMany ||
-                    (expired && !frozen) ||
+                    (expired && (!frozen || portal)) ||
                     !recipientIds.length ||
                     !form.dueAt ||
                     !document.items?.length
                   )}
-                  onClick={() => execute(direct ? "send" : manualReady ? "manual" : "excel")}
+                  onClick={() => execute(portal ? "publish" : direct ? "send" : manualReady ? "manual" : "excel")}
                 >
                   {busy
                     ? t("Working…", "处理中…")
-                    : direct
-                      ? t("Send inquiry", "确认并发送询价")
-                      : manualReady
-                        ? t("Record manual delivery", "登记已自行发送")
-                        : t("Approve and download Excel", "确认并下载 Excel")}
+                    : portal
+                      ? t("Publish inquiry", "确认发布询价")
+                      : direct
+                        ? t("Send inquiry", "确认并发送询价")
+                        : manualReady
+                          ? t("Record manual delivery", "登记已自行发送")
+                          : t("Approve and download Excel", "确认并下载 Excel")}
                 </button>
               </>
             )}

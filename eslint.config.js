@@ -19,7 +19,7 @@ export default [
   },
   js.configs.recommended,
   {
-    files: ["src/app.jsx", "src/main.jsx", "src/components/**/*.{js,jsx}"],
+    files: ["partner/main.jsx", "src/app.jsx", "src/main.jsx", "src/components/**/*.{js,jsx}"],
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "module",
@@ -29,6 +29,9 @@ export default [
         }
       },
       globals: {
+        FormData: "readonly",
+        URLSearchParams: "readonly",
+        Event: "readonly",
         window: "readonly",
         document: "readonly",
         localStorage: "readonly",
