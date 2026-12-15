@@ -1,6 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRefreshQueue, getVerifiedBrowserUser, WORKFLOW_TABLES } from "../portalPerformance.mjs";
 import { AdminLocalized, adminText } from "../adminI18n";
+import { sentSupplierIds, supplierEmail } from "../../shared/rfqRecipients.mjs";
+import SourcingGuide, { taskPhase } from "./SourcingGuide";
+import {
+  canAward,
+  currentComparison,
+  latestQuotesForBatch,
+  isOtherVersion,
+  sourcingTask
+} from "./sourcingWorkflow.mjs";
 import AiRfqWorkspace from "./AiRfqWorkspace";
 import AiQuoteComparison from "./AiQuoteComparison";
 import AiOperationsAutomation from "./AiOperationsAutomation";
@@ -8,6 +17,7 @@ import ProductionControlTower from "./ProductionControlTower";
 import WorkflowOverview, { WorkflowDisclosure } from "./WorkflowOverview";
 import { productionOverview, shippingOverview } from "./workflowPresentation.mjs";
 import "./workflowOverview.css";
+import "./sourcing.css";
 import { parseSupplierRfqWorkbook } from "./rfqExcel";
 import { downloadRfqBlob, readArchivedRfqFile } from "./rfqArchive";
 import { matchSupplierReturn, mergeImportedQuoteLines, quoteLinesForBatch, quoteTotalsFromLines } from "./quoteIntake";
@@ -62,30 +72,19 @@ const EMPTY_SUPPLIER_FORM = {
   notes: ""
 };
 
-const calculateQuoteScores = (quotes) => {
-  const priced = quotes.filter((quote) => Number(quote.unit_price) > 0);
-  const fastest = Math.min(...priced.map((quote) => Number(quote.lead_time_days || 999)), 999);
-  const cheapest = Math.min(...priced.map((quote) => Number(quote.unit_price || Infinity)), Infinity);
-
-  return quotes
-    .map((quote) => {
-      const unitPrice = Number(quote.unit_price || 0);
-      const lead = Number(quote.lead_time_days || 999);
-      const quality = Number(quote.quality_score || (quote.suppliers?.rating ? quote.suppliers.rating * 20 : 0));
-      const reliability = Number(quote.reliability_score || quote.suppliers?.reliability_score || 0);
-      const priceScore = unitPrice > 0 && Number.isFinite(cheapest) ? (cheapest / unitPrice) * 40 : 0;
-      const leadScore = lead > 0 && fastest < 999 ? (fastest / lead) * 20 : 0;
-      const score = priceScore + leadScore + Math.min(quality, 100) * 0.25 + Math.min(reliability, 100) * 0.15;
-      const aiScore = Number(quote.payload?.ai_analysis?.totalScore);
-      const aiRank = Number(quote.payload?.ai_analysis?.rank);
-      return {
-        ...quote,
-        comparisonScore: Number.isFinite(aiScore) && aiScore > 0 ? aiScore : Math.round(score * 10) / 10,
-        aiRank: Number.isFinite(aiRank) && aiRank > 0 ? aiRank : null
-      };
-    })
-    .sort((a, b) => (a.aiRank && b.aiRank ? a.aiRank - b.aiRank : b.comparisonScore - a.comparisonScore));
-};
+function focusSourcing(id) {
+  window.requestAnimationFrame(() => {
+    const target =
+      window.document.getElementById(id) ||
+      window.document.querySelector(".buy-workspace [role=tabpanel]:not([hidden])");
+    if (!target) return;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({
+      block: "start",
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"
+    });
+  });
+}
 
 function Notice({ tone = "", children }) {
   return <div className={`admin-ops-notice ${tone}`}>{children}</div>;
@@ -117,12 +116,14 @@ function StageSection({
         <div>
           <span>{stage}</span>
           <h3>{title}</h3>
-          <p>{description}</p>
+          {description && <p>{description}</p>}
         </div>
-        <div className="admin-ops-stage-actions">
-          <b>{String(status || "").replaceAll("_", " ")}</b>
-          {actions}
-        </div>
+        {(status || actions) && (
+          <div className="admin-ops-stage-actions">
+            {status && <b>{String(status).replaceAll("_", " ")}</b>}
+            {actions}
+          </div>
+        )}
       </header>
       <div className="admin-ops-body">{children}</div>
     </section>
@@ -174,8 +175,11 @@ export default function AdminWorkflowWorkspace({
   const [bulkQuoteBusy, setBulkQuoteBusy] = useState(false);
   const [bulkQuoteResults, setBulkQuoteResults] = useState([]);
   const [quoteAutoAnalyzeToken, setQuoteAutoAnalyzeToken] = useState("");
-  const [sourcingView, setSourcingView] = useState("prepare");
-  const sourcingTabs = useRef([]);
+  const [requestedView, setSourcingView] = useState("");
+  const [requestedBatch, setRequestedBatch] = useState("");
+  const [release, setRelease] = useState({});
+  const [candidateId, setCandidateId] = useState("");
+  const [comparing, setComparing] = useState(false);
   const [openingRfqFile, setOpeningRfqFile] = useState("");
   async function reopenRfqFile(file) {
     setOpeningRfqFile(file.id);
@@ -200,8 +204,6 @@ export default function AdminWorkflowWorkspace({
     });
   };
   const [showSupplierDirectory, setShowSupplierDirectory] = useState(false);
-  const sourcingProjectRef = React.useRef("");
-  const sourcingFilesProjectRef = useRef("");
 
   const [supplierForm, setSupplierForm] = useState(EMPTY_SUPPLIER_FORM);
   const [editingSupplierId, setEditingSupplierId] = useState("");
@@ -367,10 +369,12 @@ export default function AdminWorkflowWorkspace({
   };
 
   const updateProjectStage = async (stage, extra = {}) => {
-    const { error } = await supabaseClient
+    let query = supabaseClient
       .from("projects")
       .update({ current_stage: stage, ...extra })
       .eq("id", projectId);
+    if (stage === 7) query = query.lt("current_stage", 9).select("id").single();
+    const { error } = await query;
     if (error) throw error;
     onProjectChanged?.();
   };
@@ -395,9 +399,9 @@ export default function AdminWorkflowWorkspace({
       setLoading(true);
       setMessage("");
       await action();
-      setMessage(adminText(successMessage, lang));
       setActiveForm("");
       await loadData();
+      if (successMessage) setMessage(adminText(successMessage, lang));
     } catch (error) {
       setMessage(adminText(error.message || String(error), lang));
       setLoading(false);
@@ -419,7 +423,7 @@ export default function AdminWorkflowWorkspace({
         rating: Number(supplierForm.quality_score || 0) / 20,
         reliability_score: Number(supplierForm.reliability_score || 0),
         notes: supplierForm.notes,
-        is_active: true
+        is_active: editingSupplierId ? suppliers.find((row) => row.id === editingSupplierId)?.is_active !== false : true
       };
       const query = editingSupplierId
         ? supabaseClient.from("suppliers").update(payload).eq("id", editingSupplierId)
@@ -432,6 +436,7 @@ export default function AdminWorkflowWorkspace({
   };
 
   const openSupplierForm = (supplier = null) => {
+    focusSourcing("buy-directory");
     if (!supplier) {
       setEditingSupplierId("");
       setSupplierForm(EMPTY_SUPPLIER_FORM);
@@ -483,6 +488,7 @@ export default function AdminWorkflowWorkspace({
     quoteForm.supplier_id &&
     quoteForm.quote_code.trim() &&
     quoteHasSourceFile &&
+    quoteImport?.status !== "error" &&
     quoteLineItems.length &&
     quoteMissingPriceCount === 0 &&
     Number(quoteForm.lead_time_days || 0) > 0
@@ -509,9 +515,8 @@ export default function AdminWorkflowWorkspace({
   const openQuoteForm = (rfqBatchId = "", supplierId = "") => {
     const supplier = suppliers.find((row) => row.id === supplierId);
     const batch = data.rfq_batches.find((row) => row.id === rfqBatchId);
-    const existingQuote = data.supplier_quotes.find(
-      (quote) => quote.rfq_batch_id === rfqBatchId && quote.supplier_id === supplierId
-    );
+    const existingQuote = sourcingLatestQuotes.find((quote) => quote.supplier_id === supplierId);
+    focusSourcing("buy-revise");
     setQuoteForm((current) => ({
       ...current,
       rfq_batch_id: rfqBatchId,
@@ -522,15 +527,15 @@ export default function AdminWorkflowWorkspace({
       currency: existingQuote?.currency || batch?.currency || current.currency || "USD",
       unit_price: "",
       total_amount: "",
-      moq: existingQuote?.moq ?? current.moq,
-      lead_time_days: existingQuote?.lead_time_days ?? current.lead_time_days,
-      payment_terms: existingQuote?.payment_terms || current.payment_terms,
+      moq: existingQuote?.moq ?? "",
+      lead_time_days: existingQuote?.lead_time_days ?? "",
+      payment_terms: existingQuote?.payment_terms || "",
       material_confirmation: existingQuote?.material_confirmation || "",
       validity_until: existingQuote?.validity_until || "",
       risk_notes: existingQuote?.risk_notes || "",
       notes: existingQuote?.notes || "",
-      quality_score: supplier?.rating ? Number(supplier.rating) * 20 : current.quality_score,
-      reliability_score: supplier?.reliability_score || current.reliability_score
+      quality_score: supplier?.rating ? Number(supplier.rating) * 20 : "80",
+      reliability_score: supplier?.reliability_score || "80"
     }));
     const savedLines = existingQuote?.payload?.line_items;
     setQuoteLineItems(
@@ -571,7 +576,15 @@ export default function AdminWorkflowWorkspace({
         throw new Error(t("This Excel file belongs to another RFQ batch.", "这份 Excel 属于其他 RFQ 批次。"));
       }
 
-      const { lines: nextLines, matchedCount: matched } = mergeImportedQuoteLines(quoteLineItems, imported.items);
+      if (isOtherVersion(sourcingBatch, imported.metadata))
+        throw new Error(t("Different inquiry version.", "报价表与当前询价单版本不符。"));
+      const found = matchSupplierReturn({ imported, suppliers });
+      if (found && found.supplier.id !== quoteForm.supplier_id)
+        throw new Error(t("Supplier mismatch.", "报价表中的供应商与当前选择不一致。"));
+      const { lines: nextLines, matchedCount: matched } = mergeImportedQuoteLines(
+        quoteLinesForBatch(sourcingBatch, project),
+        imported.items
+      );
       const deviations = imported.items
         .filter((item) => item.deviation)
         .map((item) => `${item.itemNo}: ${item.deviation}`)
@@ -632,10 +645,11 @@ export default function AdminWorkflowWorkspace({
   const recordBulkSupplierQuotes = async (fileList) => {
     const files = Array.from(fileList || []);
     if (!files.length) return;
-    if (!sourcingBatch) {
+    if (!canCollect) {
       setMessage(t("Generate an RFQ before uploading supplier quotations.", "请先生成 RFQ，再上传供应商报价。"));
       return;
     }
+    setActiveForm("");
     if (authStatus !== "authenticated") {
       setMessage(t("Sign in with a staff account before uploading quotations.", "请先使用员工账户登录。"));
       return;
@@ -665,24 +679,29 @@ export default function AdminWorkflowWorkspace({
           message: t("Reading items, prices and commercial terms...", "正在读取品项、价格和商务条款……")
         });
         try {
-          if (file.size > 15 * 1024 * 1024) throw new Error("The quotation file is larger than 15 MB.");
+          if (file.size > 15 * 1024 * 1024) throw new Error(t("Maximum size is 15 MB.", "每份报价表不能超过 15 MB。"));
           const imported = await parseSupplierRfqWorkbook(file);
           if (imported.metadata.project_id && String(imported.metadata.project_id) !== String(projectId)) {
-            throw new Error("This quotation belongs to another project.");
+            throw new Error(t("This quotation belongs to another project.", "报价表属于其他项目。"));
           }
           if (imported.metadata.rfq_batch_id && String(imported.metadata.rfq_batch_id) !== String(sourcingBatch.id)) {
-            throw new Error("This quotation belongs to another RFQ batch.");
+            throw new Error(t("This quotation belongs to another RFQ batch.", "报价表与当前询价批次不符。"));
           }
 
+          if (isOtherVersion(sourcingBatch, imported.metadata))
+            throw new Error(t("Different inquiry version.", "报价表与当前询价单版本不符。"));
           const supplierMatch = matchSupplierReturn({
             imported,
-            suppliers,
+            suppliers: invitedSuppliers,
             batch: sourcingBatch,
             fileName: file.name
           });
           if (!supplierMatch) {
             throw new Error(
-              "The supplier could not be matched confidently. Add the supplier company or email to the workbook, then upload it again."
+              t(
+                "Check company or email, or import from the supplier row.",
+                "未识别到受邀供应商。请检查公司名称或邮箱，或在对应供应商一行单独导入。"
+              )
             );
           }
 
@@ -690,7 +709,12 @@ export default function AdminWorkflowWorkspace({
           const merged = mergeImportedQuoteLines(baseLines, imported.items);
           if (!merged.lines.length) throw new Error("The approved RFQ has no BOM items to compare.");
           if (merged.missingCount) {
-            throw new Error(`${merged.missingCount} RFQ item price(s) could not be matched from this quotation.`);
+            throw new Error(
+              t(
+                `${merged.missingCount} item prices missing.`,
+                `有 ${merged.missingCount} 项未匹配到价格，请单独导入并复核。`
+              )
+            );
           }
 
           const safeName = file.name.replace(/[^a-zA-Z0-9._-]+/g, "-");
@@ -786,6 +810,7 @@ export default function AdminWorkflowWorkspace({
               .from("supplier_quotes")
               .update(quoteValues)
               .eq("id", existing.id)
+              .eq("updated_at", existing.updated_at)
               .select()
               .single();
             if (updateError) throw updateError;
@@ -845,7 +870,11 @@ export default function AdminWorkflowWorkspace({
             `已自动录入 ${savedCount} 份供应商报价，无需逐项填写单价。`
           )
         );
-        if (existingBySupplier.size >= 2) setQuoteAutoAnalyzeToken(`${sourcingBatch.id}:${Date.now()}`);
+        setCandidateId("");
+        if (existingBySupplier.size >= 2) {
+          setQuoteAutoAnalyzeToken(`${sourcingBatch.id}:${Date.now()}`);
+          if (savedCount === files.length) openSourcing("decide");
+        }
       }
     } catch (error) {
       setMessage(error.message || String(error));
@@ -858,7 +887,13 @@ export default function AdminWorkflowWorkspace({
     event.preventDefault();
     const supplier = suppliers.find((row) => row.id === quoteForm.supplier_id);
     const existingQuote = data.supplier_quotes.find((row) => row.id === editingQuoteId);
-    runAction("Supplier quote recorded and comparison refreshed.", async () => {
+    if (
+      !canCollect ||
+      quoteForm.rfq_batch_id !== sourcingBatch.id ||
+      !invitedSuppliers.some((row) => row.id === supplier?.id)
+    )
+      return;
+    runAction(t("Quotation saved.", "供应商报价已保存。"), async () => {
       if (!quoteFile && !existingQuote?.payload?.supplier_quote_file) {
         throw new Error(
           t(
@@ -948,6 +983,7 @@ export default function AdminWorkflowWorkspace({
           .from("supplier_quotes")
           .update(quoteValues)
           .eq("id", editingQuoteId)
+          .eq("updated_at", existingQuote.updated_at)
           .select()
           .single();
         if (updateError) throw updateError;
@@ -984,6 +1020,11 @@ export default function AdminWorkflowWorkspace({
         }
       );
       await updateProjectStage(7);
+      setCandidateId("");
+      if (sourcingLatestQuotes.length + (editingQuoteId ? 0 : 1) >= 2) {
+        setQuoteAutoAnalyzeToken(`${sourcingBatch.id}:${Date.now()}`);
+        openSourcing("decide");
+      }
       setQuoteFile(null);
       setQuoteImport(null);
       setEditingQuoteId("");
@@ -991,41 +1032,25 @@ export default function AdminWorkflowWorkspace({
   };
 
   const selectQuote = (quote) => {
-    runAction(`${quote.supplier_name} approved as selected supplier.`, async () => {
-      const { error: resetError } = await supabaseClient
-        .from("supplier_quotes")
-        .update({ status: "not_selected" })
-        .eq("project_id", projectId)
-        .eq("rfq_batch_id", quote.rfq_batch_id);
-      if (resetError) throw resetError;
-      const { error: selectError } = await supabaseClient
-        .from("supplier_quotes")
-        .update({ status: "selected" })
-        .eq("id", quote.id);
-      if (selectError) throw selectError;
-      await insert("approvals", {
-        project_id: projectId,
-        stage_id: "S08",
-        approval_type: "supplier_selection",
-        status: "approved",
-        reviewer_name: "Cho",
-        notes: `Selected ${quote.supplier_name} at ${money(quote.unit_price, quote.currency)} per unit.`,
-        reviewed_at: new Date().toISOString(),
-        payload: {
-          quote_id: quote.id,
-          supplier_id: quote.supplier_id,
-          comparison_score: quote.comparisonScore,
-          ai_rank: quote.payload?.ai_analysis?.rank || null,
-          ai_recommended: quote.payload?.ai_analysis?.recommended === true,
-          analysis_hash: quote.payload?.ai_analysis?.analysisHash || null
-        }
+    if (
+      loading ||
+      comparing ||
+      projectWinner ||
+      quote.id !== candidateId ||
+      !canAward(quote, comparison, sourcingBatch)
+    )
+      return;
+    runAction(null, async () => {
+      const { error } = await supabaseClient.rpc("confirm_supplier_order", {
+        p_project_id: projectId,
+        p_batch_id: sourcingBatch.id,
+        p_quote_id: quote.id,
+        p_analysis_hash: quote.payload.ai_analysis.analysisHash
       });
-      await writeEvent("S08", "supplier_selected", `${quote.supplier_name} selected by Cho.`, {
-        quote_id: quote.id,
-        analysis_hash: quote.payload?.ai_analysis?.analysisHash || null,
-        ai_recommended: quote.payload?.ai_analysis?.recommended === true
-      });
-      await updateProjectStage(9, { selected_supplier: quote });
+      if (error) throw error;
+      onProjectChanged?.();
+      setCandidateId("");
+      focusSourcing("workflow-sourcing-decide");
     });
   };
 
@@ -1246,176 +1271,62 @@ export default function AdminWorkflowWorkspace({
     });
   };
 
-  const scoredQuotes = useMemo(() => {
-    const supplierMap = new Map(suppliers.map((supplier) => [supplier.id, supplier]));
-    return calculateQuoteScores(
-      data.supplier_quotes.map((quote) => ({ ...quote, suppliers: supplierMap.get(quote.supplier_id) }))
-    );
-  }, [data.supplier_quotes, suppliers]);
-  const sourcingBatch = useMemo(
-    () =>
-      data.rfq_batches.find((batch) => batch.status === "sent") ||
-      data.rfq_batches.find((batch) => batch.status === "approved") ||
-      data.rfq_batches.find((batch) => batch.payload?.document) ||
-      data.rfq_batches[0] ||
-      null,
-    [data.rfq_batches]
+  const projectWinner = data.supplier_quotes.find((quote) => quote.status === "selected");
+  const sourcingBatch =
+    data.rfq_batches.find((batch) => batch.id === (requestedBatch || projectWinner?.rfq_batch_id)) ||
+    data.rfq_batches[0];
+  const sourcingLatestQuotes = useMemo(
+    () => latestQuotesForBatch(sourcingBatch, data.supplier_quotes),
+    [sourcingBatch, data.supplier_quotes]
   );
-  const sourcingQuotes = useMemo(
-    () => data.supplier_quotes.filter((quote) => !sourcingBatch || quote.rfq_batch_id === sourcingBatch.id),
-    [data.supplier_quotes, sourcingBatch]
-  );
-  const sourcingLatestQuotes = useMemo(() => {
-    const latestBySupplier = new Map();
-    sourcingQuotes.forEach((quote) => {
-      const key = quote.supplier_id || quote.id;
-      const current = latestBySupplier.get(key);
-      const quoteTime = new Date(quote.updated_at || quote.received_at || quote.created_at || 0).getTime();
-      const currentTime = current
-        ? new Date(current.updated_at || current.received_at || current.created_at || 0).getTime()
-        : -1;
-      if (!current || quoteTime >= currentTime) latestBySupplier.set(key, quote);
-    });
-    return [...latestBySupplier.values()];
-  }, [sourcingQuotes]);
-  const invitedSuppliers = useMemo(() => {
-    const ids = sourcingBatch?.supplier_ids || [];
-    return ids.map((id) => suppliers.find((supplier) => supplier.id === id)).filter(Boolean);
-  }, [sourcingBatch, suppliers]);
+  const selectedQuote = projectWinner?.rfq_batch_id === sourcingBatch?.id ? projectWinner : null;
+  const sentIds = sentSupplierIds(sourcingBatch);
+  // Existing manual projects can already have returns without a recorded dispatch.
+  const replyIds = sourcingLatestQuotes.map((row) => row.supplier_id).filter(Boolean);
+  const trackedIds = [...new Set([...sentIds, ...replyIds])];
+  const invitedSuppliers = trackedIds.map((id) => suppliers.find((supplier) => supplier.id === id)).filter(Boolean);
+  const comparison = currentComparison(sourcingBatch, sourcingLatestQuotes, data.project_files);
   const sourcingResponseCount = sourcingLatestQuotes.length;
-  const rfqExcelFile = data.project_files.find(
-    (file) => file.file_group === "rfq_excel" && (!sourcingBatch || file.payload?.rfq_batch_id === sourcingBatch.id)
-  );
-  const quoteAnalysisFile = data.project_files.find(
-    (file) =>
-      file.file_group === "quote_analysis" &&
-      (!sourcingBatch || file.payload?.analysis?.rfqBatchId === sourcingBatch.id)
-  );
-  const quoteAnalysisReady = Boolean(
-    quoteAnalysisFile &&
-    sourcingLatestQuotes.length >= 2 &&
-    sourcingLatestQuotes.every((quote) => quote.payload?.ai_analysis?.analysisHash === quoteAnalysisFile.sha256)
-  );
-  const sourcingLatestQuoteIds = new Set(sourcingLatestQuotes.map((quote) => quote.id));
-  const sourcingScoredQuotes = scoredQuotes.filter((quote) => sourcingLatestQuoteIds.has(quote.id));
-  const recommendedQuoteId = quoteAnalysisReady
-    ? quoteAnalysisFile?.payload?.analysis?.recommendation?.quoteId || null
-    : null;
-  const selectedQuote = sourcingScoredQuotes.find((quote) => quote.status === "selected") || null;
-  const sourcingItemCount = project?.items?.length || 0;
-  const sourcingPieceCount = (project?.items || []).reduce(
-    (total, item) => total + Number(item.quantity || item.qty || 0),
-    0
-  );
-  const sourcingHasDocument = Boolean(sourcingBatch?.payload?.document);
-  const sourcingHasReleasedRfq = Boolean(
-    rfqExcelFile || sourcingBatch?.status === "sent" || sourcingBatch?.payload?.dispatch
-  );
-  const sourcingSuggestedView =
-    selectedQuote || quoteAnalysisReady
-      ? "decide"
-      : sourcingHasReleasedRfq || sourcingResponseCount > 0
-        ? "collect"
-        : "prepare";
-  const sourcingPhases = [
-    {
-      id: "prepare",
-      stage: "S06",
-      label: t("Prepare RFQ", "准备询价"),
-      detail: sourcingHasReleasedRfq
-        ? t("Released to suppliers", "已发给供应商")
-        : sourcingHasDocument
-          ? t("Draft ready for review", "草稿待审核")
-          : t("Use approved intake data", "引用已批准订单资料"),
-      done: sourcingHasReleasedRfq
-    },
-    {
-      id: "collect",
-      stage: "S07",
-      label: t("Collect quotes", "收集报价"),
-      detail: invitedSuppliers.length
-        ? t(
-            `${sourcingResponseCount} of ${invitedSuppliers.length} received`,
-            `已收到 ${sourcingResponseCount}/${invitedSuppliers.length} 份`
-          )
-        : t("Waiting for supplier list", "等待供应商名单"),
-      done: Boolean(quoteAnalysisReady || selectedQuote)
-    },
-    {
-      id: "decide",
-      stage: "S08",
-      label: t("Select best quote", "选择最优报价"),
-      detail:
-        selectedQuote?.supplier_name ||
-        (quoteAnalysisReady ? t("Recommendation ready", "推荐结果待批准") : t("Comparison pending", "等待比价")),
-      done: Boolean(selectedQuote)
-    }
-  ];
-  const sourcingNextAction = selectedQuote
-    ? {
-        phase: "decide",
-        label: t("Supplier appointed", "供应商已选定"),
-        detail: selectedQuote.supplier_name || selectedQuote.suppliers?.name || "-",
-        complete: true
-      }
-    : quoteAnalysisReady
-      ? {
-          phase: "decide",
-          label: t("Approve the winning supplier", "批准中选供应商"),
-          detail: t("Comparison is ready for Cho's commercial decision.", "比价已完成，等待 Cho 作商业决策。")
-        }
-      : sourcingLatestQuotes.length >= 2
-        ? {
-            phase: "decide",
-            label: t("Compare returned quotations", "比较已回传报价"),
-            detail: t(
-              "Normalize price, lead time and commercial risk before selection.",
-              "统一比较价格、交期与商务风险。"
-            )
-          }
-        : sourcingHasReleasedRfq
-          ? {
-              phase: "collect",
-              label: t("Upload supplier returns", "上传供应商回传"),
-              detail: t(
-                `${Math.max(0, 2 - sourcingLatestQuotes.length)} more quotation(s) unlock comparison.`,
-                `再录入 ${Math.max(0, 2 - sourcingLatestQuotes.length)} 份报价即可启用比价。`
-              )
-            }
-          : sourcingHasDocument
-            ? {
-                phase: "prepare",
-                label: t("Review and release the RFQ", "审核并发出询价"),
-                detail: t(
-                  "Confirm the approved intake data, supplier list and commercial terms.",
-                  "确认已批准的订单资料、供应商名单与商务条件。"
-                )
-              }
-            : {
-                phase: "prepare",
-                label: t("Create RFQ from approved intake", "从已批准订单生成询价"),
-                detail: t(
-                  `${sourcingItemCount} approved line item(s) are ready to reuse.`,
-                  `可直接引用前一阶段的 ${sourcingItemCount} 项已批准明细。`
-                )
-              };
-
-  useEffect(() => {
-    if (flow !== "sourcing" || !projectId) return;
-    if (sourcingProjectRef.current !== projectId) {
-      sourcingProjectRef.current = projectId;
-      if (sourcingFilesProjectRef.current !== projectId) {
-        sourcingFilesProjectRef.current = "";
-        setSourcingView(sourcingSuggestedView);
-      }
-      setShowSupplierDirectory(false);
-      return;
-    }
-    // Loading the saved batch must not override an explicit request to reopen files.
-    if (sourcingFilesProjectRef.current === projectId) return;
-    const rank = { prepare: 0, collect: 1, decide: 2 };
-    setSourcingView((current) => (rank[sourcingSuggestedView] > rank[current] ? sourcingSuggestedView : current));
-  }, [flow, projectId, sourcingSuggestedView]);
+  const pending = release.batchId === sourcingBatch?.id ? release.pending || 0 : 0;
+  const canCollect = Boolean(!projectWinner && sourcingBatch && invitedSuppliers.length && !comparing && !release.busy);
+  const task = sourcingTask({
+    batch: sourcingBatch,
+    selected: projectWinner,
+    sent: sentIds.length,
+    count: sourcingResponseCount,
+    comparison,
+    pending,
+    manualReady: release.manualReady,
+    candidate: canAward(
+      sourcingLatestQuotes.find((row) => row.id === candidateId),
+      comparison,
+      sourcingBatch
+    ),
+    canSelect: sourcingLatestQuotes.some((quote) => canAward(quote, comparison, sourcingBatch))
+  });
+  const sourcingView = requestedView || taskPhase[task];
+  const openSourcing = (view, id = `workflow-sourcing-${view}`) => {
+    setShowSupplierDirectory(false);
+    setSourcingView(view);
+    focusSourcing(id);
+  };
+  const followSourcingTask = () => {
+    if (task === "production" || task === "intake") return onNavigateFlow?.(task);
+    const target = { manual: "send", correct: "collect" }[task] || task;
+    openSourcing(taskPhase[task], `buy-${target}`);
+  };
+  const sourcingBusy = loading || bulkQuoteBusy || quoteImportBusy || comparing || release.busy;
+  const changeSourcingBatch = (id) => {
+    setRequestedBatch(id);
+    setSourcingView("");
+    setCandidateId("");
+    setRelease({});
+    setBulkQuoteResults([]);
+    setQuoteAutoAnalyzeToken("");
+    setActiveForm("");
+    setShowSupplierDirectory(false);
+    setMessage("");
+  };
 
   if (!dbConnected)
     return localize(
@@ -1441,7 +1352,9 @@ export default function AdminWorkflowWorkspace({
       {message && (
         <Notice
           tone={
-            /saved|approved|recorded|generated|sent|已保存|已批准|已记录|已生成|已发送|已刷新|已放行/i.test(message)
+            /saved|approved|recorded|generated|sent|已保存|已批准|已记录|已生成|已发送|已刷新|已放行|已自动录入|已修改/i.test(
+              message
+            )
               ? "success"
               : "error"
           }
@@ -1458,883 +1371,711 @@ export default function AdminWorkflowWorkspace({
   );
 
   if (flow === "sourcing") {
+    const records = data.project_files.filter((file) =>
+      ["rfq_document", "rfq_dispatch", "rfq_excel", "rfq_pdf", "supplier_quote", "quote_analysis"].includes(
+        file.file_group
+      )
+    );
     return localize(
-      <div className="admin-ops-workspace sourcing-next-workspace workflow-next-workspace">
+      <div className="admin-ops-workspace sourcing-next-workspace workflow-next-workspace buy-workspace">
         {statusBanner}
-        <section className="sourcing-next-hero">
-          <div className="sourcing-next-hero-copy">
-            <span className="sourcing-next-kicker">{t("ACTIVE SOURCING · S06–S08", "当前采购 · S06–S08")}</span>
-            <h2>{project?.orderId || project?.projectName || t("Supplier sourcing", "供应商采购")}</h2>
-            <p>
-              {t(
-                "Reuse the approved order package, collect comparable supplier returns, then make one traceable commercial decision.",
-                "直接引用已批准的订单资料，收集可比较的供应商报价，再作出一次可追溯的商业决策。"
-              )}
-            </p>
-          </div>
-          <div className="sourcing-next-hero-action">
-            <span className={`sourcing-next-status ${sourcingNextAction.complete ? "complete" : ""}`}>
-              {sourcingNextAction.complete ? t("SELECTED", "已选定") : t("NEXT ACTION", "下一步")}
-            </span>
-            <strong>{sourcingNextAction.label}</strong>
-            <small>{sourcingNextAction.detail}</small>
-            <button
-              type="button"
-              className="sourcing-next-primary"
-              disabled={Boolean(sourcingNextAction.complete)}
-              onClick={() => setSourcingView(sourcingNextAction.phase)}
-            >
-              {sourcingNextAction.complete
-                ? t("Decision recorded", "决策已记录")
-                : sourcingNextAction.phase === "prepare"
-                  ? t("Prepare RFQ", "准备询价")
-                  : sourcingNextAction.phase === "collect"
-                    ? t("Collect supplier quotes", "收集供应商报价")
-                    : t("Review supplier decision", "审核供应商选择")}
-            </button>
-          </div>
-          <div className="sourcing-next-metrics">
-            <div>
-              <strong>{sourcingItemCount}</strong>
-              <span>{t("LINE ITEMS", "订单明细")}</span>
-            </div>
-            <div>
-              <strong>{sourcingPieceCount}</strong>
-              <span>{t("PIECES", "家具件数")}</span>
-            </div>
-            <div>
-              <strong>{invitedSuppliers.length || 0}</strong>
-              <span>{t("SUPPLIERS", "询价供应商")}</span>
-            </div>
-            <div className={sourcingResponseCount ? "attention" : ""}>
-              <strong>{sourcingResponseCount}</strong>
-              <span>{t("QUOTES RETURNED", "已回传报价")}</span>
-            </div>
-          </div>
-        </section>
+        {authStatus === "checking" ? <Notice>{t("Loading inquiry…", "正在读取询价单…")}</Notice> : null}
+        {authStatus === "authenticated" && (
+          <>
+            <SourcingGuide
+              t={t}
+              project={project}
+              batches={data.rfq_batches}
+              batch={sourcingBatch}
+              onBatch={changeSourcingBatch}
+              task={task}
+              view={sourcingView}
+              onView={(view) => {
+                setSourcingView(view);
+                setShowSupplierDirectory(false);
+              }}
+              onNext={followSourcingTask}
+              sent={sentIds.length}
+              pending={pending}
+              count={sourcingResponseCount}
+              selected={selectedQuote}
+              manual={release.manual}
+              comparison={comparison}
+              loading={sourcingBusy}
+              refresh={() => loadData()}
+            />
 
-        <section className="sourcing-next-stage-card">
-          <div className="sourcing-next-section-title">
-            <div>
-              <span>{t("PURCHASING FLOW", "采购流程")}</span>
-              <h3>{t("Prepare, collect, decide", "准备、收集、决策")}</h3>
-            </div>
-            <div className="sourcing-next-secondary-actions">
-              <button
-                type="button"
-                onClick={() => {
-                  sourcingFilesProjectRef.current = projectId;
-                  setSourcingView("prepare");
-                  window.requestAnimationFrame(() => {
-                    document
-                      .getElementById(`rfq-files-${projectId}`)
-                      ?.scrollIntoView({ behavior: "smooth", block: "start" });
-                  });
-                }}
-              >
-                {t("RFQ files", "RFQ 文件")}
-              </button>
-              <button type="button" onClick={() => setShowSupplierDirectory((current) => !current)}>
-                {showSupplierDirectory ? t("Hide suppliers", "收起供应商") : t("Manage suppliers", "管理供应商")}
-              </button>
-              <button type="button" onClick={loadData} disabled={loading}>
-                {t("Refresh", "刷新")}
-              </button>
-            </div>
-          </div>
-          <div className="sourcing-next-stage-track" role="tablist" aria-label={t("Sourcing phases", "采购阶段")}>
-            {sourcingPhases.map((phase, index) => (
-              <button
-                ref={(node) => {
-                  sourcingTabs.current[index] = node;
-                }}
-                key={phase.id}
-                type="button"
-                role="tab"
-                id={`workflow-sourcing-tab-${phase.id}`}
-                aria-controls={`workflow-sourcing-${phase.id}`}
-                aria-selected={sourcingView === phase.id}
-                tabIndex={sourcingView === phase.id ? 0 : -1}
-                className={`${phase.done ? "complete" : ""} ${sourcingView === phase.id ? "current" : ""}`.trim()}
-                onClick={() => setSourcingView(phase.id)}
-                onKeyDown={(event) => {
-                  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-                  event.preventDefault();
-                  const next =
-                    event.key === "Home"
-                      ? 0
-                      : event.key === "End"
-                        ? sourcingPhases.length - 1
-                        : (index + (event.key === "ArrowRight" ? 1 : -1) + sourcingPhases.length) %
-                          sourcingPhases.length;
-                  setSourcingView(sourcingPhases[next].id);
-                  sourcingTabs.current[next]?.focus();
-                }}
-              >
-                <span className="sourcing-next-stage-line" />
-                <small>{phase.stage}</small>
-                <strong>{phase.label}</strong>
-                <p>{phase.detail}</p>
-              </button>
-            ))}
-          </div>
-        </section>
-
-        <div className="admin-ops-grid sourcing-next-grid">
-          <StageSection
-            stage="SUPPLIERS"
-            title="Supplier directory"
-            status={`${suppliers.length} active`}
-            description="Reusable supplier contacts, capability tags and performance scores."
-            wide
-            hidden={!showSupplierDirectory}
-            className="sourcing-next-panel sourcing-next-supplier-panel"
-            actions={
-              <button
-                onClick={() =>
-                  activeForm === "supplier" && !editingSupplierId ? closeSupplierForm() : openSupplierForm()
+            <div className="admin-ops-grid sourcing-next-grid">
+              <StageSection
+                stage="SUPPLIERS"
+                title="Supplier directory"
+                status={t(`${suppliers.length} suppliers`, `${suppliers.length} 家`)}
+                description="Reusable supplier contacts, capability tags and performance scores."
+                wide
+                hidden={!showSupplierDirectory}
+                className="sourcing-next-panel sourcing-next-supplier-panel"
+                actions={
+                  <>
+                    <button
+                      type="button"
+                      id="buy-directory"
+                      onClick={() => {
+                        closeSupplierForm();
+                        openSourcing("prepare", "buy-invite");
+                      }}
+                    >
+                      {t("Back to selection", "返回选择")}
+                    </button>
+                    <button
+                      onClick={() =>
+                        activeForm === "supplier" && !editingSupplierId ? closeSupplierForm() : openSupplierForm()
+                      }
+                    >
+                      {activeForm === "supplier" && !editingSupplierId
+                        ? t("Close form", "关闭表单")
+                        : t("Add supplier", "新增供应商")}
+                    </button>
+                  </>
                 }
               >
-                {activeForm === "supplier" && !editingSupplierId
-                  ? t("Close form", "关闭表单")
-                  : t("Add supplier", "新增供应商")}
-              </button>
-            }
-          >
-            {activeForm === "supplier" && (
-              <form className="admin-ops-form" onSubmit={submitSupplier}>
-                <div className="supplier-form-heading">
-                  <div>
-                    <span>
-                      {editingSupplierId ? t("EDIT SUPPLIER", "修改供应商资料") : t("NEW SUPPLIER", "新增供应商")}
-                    </span>
-                    <strong>
-                      {editingSupplierId
-                        ? t("Update the factory contact and portal login email", "修改工厂联系人及生产工作台登录邮箱")
-                        : t("Create a reusable supplier record", "建立可重复使用的供应商资料")}
-                    </strong>
-                  </div>
-                  {editingSupplierId && (
-                    <button type="button" onClick={closeSupplierForm}>
-                      {t("Cancel editing", "取消修改")}
-                    </button>
-                  )}
-                </div>
-                <Field label="Supplier name">
-                  <input
-                    required
-                    value={supplierForm.name}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, name: e.target.value })}
-                  />
-                </Field>
-                <Field label="Supplier code">
-                  <input
-                    value={supplierForm.code}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, code: e.target.value })}
-                  />
-                </Field>
-                <Field label="Category">
-                  <input
-                    value={supplierForm.category}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, category: e.target.value })}
-                  />
-                </Field>
-                <Field label="Capabilities">
-                  <input
-                    placeholder="chairs, upholstery, metalwork"
-                    value={supplierForm.capabilities}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, capabilities: e.target.value })}
-                  />
-                </Field>
-                <Field label="Contact">
-                  <input
-                    value={supplierForm.contact_name}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, contact_name: e.target.value })}
-                  />
-                </Field>
-                <Field label="Email">
-                  <input
-                    type="email"
-                    required
-                    value={supplierForm.contact_email}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, contact_email: e.target.value })}
-                  />
-                </Field>
-                <Field label="Phone">
-                  <input
-                    value={supplierForm.phone}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, phone: e.target.value })}
-                  />
-                </Field>
-                <Field label="Country / city">
-                  <input
-                    value={`${supplierForm.country}${supplierForm.city ? ` / ${supplierForm.city}` : ""}`}
-                    onChange={(e) => {
-                      const [country, city = ""] = e.target.value.split("/");
-                      setSupplierForm({ ...supplierForm, country: country.trim(), city: city.trim() });
-                    }}
-                  />
-                </Field>
-                <Field label="Quality score">
-                  <input
-                    type="number"
-                    min="0"
-                    max="100"
-                    value={supplierForm.quality_score}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, quality_score: e.target.value })}
-                  />
-                </Field>
-                <Field label="Reliability">
-                  <input
-                    type="number"
-                    min="0"
-                    max="100"
-                    value={supplierForm.reliability_score}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, reliability_score: e.target.value })}
-                  />
-                </Field>
-                <Field label="Notes" wide>
-                  <textarea
-                    value={supplierForm.notes}
-                    onChange={(e) => setSupplierForm({ ...supplierForm, notes: e.target.value })}
-                  />
-                </Field>
-                <div className="admin-ops-form-actions">
-                  <button type="button" onClick={closeSupplierForm} disabled={loading}>
-                    {t("Cancel", "取消")}
-                  </button>
-                  <button className="btn-premium" disabled={loading}>
-                    {editingSupplierId
-                      ? t("Save supplier changes", "保存供应商修改")
-                      : t("Save supplier", "保存供应商")}
-                  </button>
-                </div>
-              </form>
-            )}
-            {suppliers.length ? (
-              <div className="admin-table-wrap">
-                <table className="admin-mini-table">
-                  <thead>
-                    <tr>
-                      <th>Supplier</th>
-                      <th>Capabilities</th>
-                      <th>Contact</th>
-                      <th>Quality</th>
-                      <th>Reliability</th>
-                      <th>{t("Actions", "操作")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {suppliers.map((supplier) => (
-                      <tr key={supplier.id}>
-                        <td>
-                          <strong>{supplier.name}</strong>
-                          <br />
-                          <small>{supplier.code || supplier.category || "-"}</small>
-                        </td>
-                        <td>{(supplier.capabilities || []).join(", ") || "-"}</td>
-                        <td>
-                          {supplier.contact_person || "-"}
-                          <br />
-                          <small>{supplier.email || supplier.phone}</small>
-                        </td>
-                        <td>{supplier.rating ? Math.round(Number(supplier.rating) * 20) : "-"}</td>
-                        <td>{supplier.reliability_score || "-"}</td>
-                        <td>
-                          <button type="button" onClick={() => openSupplierForm(supplier)}>
-                            {t("Edit details", "修改资料")}
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <Empty>No suppliers yet. Add the first supplier before creating an RFQ.</Empty>
-            )}
-          </StageSection>
-
-          <StageSection
-            stage="S06"
-            panelId="workflow-sourcing-prepare"
-            tabId="workflow-sourcing-tab-prepare"
-            title="RFQ Excel preparation"
-            status={data.rfq_batches[0]?.status || "pending"}
-            description="Generate and approve a bilingual RFQ, then download the supplier-fillable Excel file for sending from your own mailbox."
-            wide
-            hidden={sourcingView !== "prepare"}
-            className="sourcing-next-panel sourcing-next-prepare-panel"
-          >
-            <AiRfqWorkspace
-              lang={lang}
-              project={project}
-              supabaseClient={supabaseClient}
-              batches={data.rfq_batches}
-              projectFiles={data.project_files}
-              intakeFiles={data.intake_files}
-              intakeJobs={data.intake_jobs.filter(activeProjectJob)}
-              specifications={project?.specifications || []}
-              suppliers={suppliers}
-              onChanged={loadData}
-              displayMode="hierarchical"
-            />
-          </StageSection>
-
-          <StageSection
-            stage="S07"
-            panelId="workflow-sourcing-collect"
-            tabId="workflow-sourcing-tab-collect"
-            title="Supplier return intake and comparison"
-            status={`${scoredQuotes.length} quotes`}
-            description="Upload several supplier quotation workbooks. The system reads and records the prices automatically, then Crafton compares the offers."
-            wide
-            hidden={sourcingView !== "collect"}
-            className="sourcing-next-panel sourcing-next-collect-panel"
-            actions={
-              <button
-                onClick={() => (activeForm === "quote" ? setActiveForm("") : openQuoteForm(sourcingBatch?.id || ""))}
-              >
-                {t("Manual review", "人工复核")}
-              </button>
-            }
-          >
-            <section className="bulk-quote-intake">
-              <div className="bulk-quote-intake-copy">
-                <span>QUOTE INTAKE · NO MANUAL PRICE ENTRY</span>
-                <strong>{t("Upload all returned supplier quotations", "一次上传所有供应商回传报价")}</strong>
-                <p>
-                  {t(
-                    "Select several .xlsx quotation files. Supplier identity, BOM items, unit prices, currency, MOQ, lead time and terms are read automatically. Once two quotations are recorded, comparison starts automatically.",
-                    "可同时选择多份 .xlsx 报价表。系统会自动读取供应商、BOM、单价、币种、MOQ、交期和条款；录入两家后会自动开始比价。"
-                  )}
-                </p>
-              </div>
-              <label
-                className={sourcingBatch && !bulkQuoteBusy ? "bulk-quote-dropzone" : "bulk-quote-dropzone disabled"}
-              >
-                <input
-                  type="file"
-                  multiple
-                  accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                  disabled={!sourcingBatch || bulkQuoteBusy}
-                  onChange={(event) => {
-                    recordBulkSupplierQuotes(event.target.files);
-                    event.target.value = "";
-                  }}
-                />
-                <strong>
-                  {bulkQuoteBusy
-                    ? t("We are reading quotations...", "正在读取报价……")
-                    : t("Choose several quotation files", "选择多份供应商报价表")}
-                </strong>
-                <small>{t("Excel .xlsx · up to 15 MB each", "Excel .xlsx · 每份不超过 15 MB")}</small>
-              </label>
-              {bulkQuoteResults.length > 0 && (
-                <div className="bulk-quote-results">
-                  {bulkQuoteResults.map((result, index) => (
-                    <article key={`${result.fileName}-${index}`} data-status={result.status}>
+                {activeForm === "supplier" && (
+                  <form className="admin-ops-form" onSubmit={submitSupplier}>
+                    <div className="supplier-form-heading">
                       <div>
-                        <strong>{result.fileName}</strong>
-                        <span>{result.supplierName || result.message}</span>
+                        <span>
+                          {editingSupplierId ? t("EDIT SUPPLIER", "修改供应商资料") : t("NEW SUPPLIER", "新增供应商")}
+                        </span>
+                        <strong>
+                          {editingSupplierId
+                            ? t(
+                                "Update the factory contact and portal login email",
+                                "修改工厂联系人及生产工作台登录邮箱"
+                              )
+                            : t("Create a reusable supplier record", "建立可重复使用的供应商资料")}
+                        </strong>
                       </div>
-                      <b>
-                        {result.status === "saved"
-                          ? money(result.totalAmount, result.currency)
-                          : result.status === "processing"
-                            ? t("Reading...", "读取中……")
-                            : result.status === "error"
-                              ? t("Needs review", "需要复核")
-                              : t("Queued", "等待处理")}
-                      </b>
-                      {result.supplierName && <small>{result.message}</small>}
-                    </article>
-                  ))}
-                </div>
-              )}
-            </section>
-            <div className="supplier-response-tracker">
-              <div className="supplier-response-heading">
-                <div>
-                  <strong>{t("Supplier response tracker", "供应商回传跟踪")}</strong>
-                  <span>
-                    {sourcingBatch
-                      ? `${sourcingBatch.rfq_code} · ${t("Due", "截止")} ${shortDate(sourcingBatch.due_at)}`
-                      : t("Generate and save an RFQ to start tracking.", "生成并保存 RFQ 后即可开始跟踪。")}
-                  </span>
-                </div>
-                {invitedSuppliers.length > 0 && (
-                  <b>
-                    {t(
-                      `${sourcingResponseCount} of ${invitedSuppliers.length} returned`,
-                      `已回传 ${sourcingResponseCount}/${invitedSuppliers.length}`
-                    )}
-                  </b>
-                )}
-              </div>
-              {invitedSuppliers.length ? (
-                <div className="admin-table-wrap">
-                  <table className="admin-mini-table supplier-response-table">
-                    <thead>
-                      <tr>
-                        <th>{t("Supplier", "供应商")}</th>
-                        <th>{t("RFQ Excel", "RFQ Excel")}</th>
-                        <th>{t("Due", "截止时间")}</th>
-                        <th>{t("Response", "回传状态")}</th>
-                        <th>{t("Quoted total", "报价总额")}</th>
-                        <th></th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {invitedSuppliers.map((supplier) => {
-                        const quote = sourcingQuotes.find((row) => row.supplier_id === supplier.id);
-                        const overdue =
-                          !quote &&
-                          sourcingHasReleasedRfq &&
-                          sourcingBatch?.due_at &&
-                          new Date(sourcingBatch.due_at).getTime() < Date.now();
-                        const responseStatus = quote
-                          ? t("Recorded", "已录入")
-                          : !sourcingHasReleasedRfq
-                            ? t("RFQ not released", "询价尚未发出")
-                            : overdue
-                              ? t("Overdue", "已逾期")
-                              : t("Waiting for upload", "等待上传");
-                        return (
-                          <tr key={supplier.id}>
-                            <td>
-                              <strong>{supplier.name}</strong>
-                              <br />
-                              <small>
-                                {supplier.email || supplier.contact_email || t("Email missing", "缺少邮箱")}
-                              </small>
-                            </td>
-                            <td>
-                              {sourcingHasReleasedRfq ? (
-                                <>
-                                  <strong>
-                                    {sourcingBatch?.status === "sent" ? t("Sent", "已发送") : t("Ready", "已生成")}
-                                  </strong>
-                                  <br />
-                                  <small>{shortDate(sourcingBatch?.sent_at || rfqExcelFile?.created_at)}</small>
-                                </>
-                              ) : (
-                                "-"
-                              )}
-                            </td>
-                            <td>{shortDate(sourcingBatch?.due_at)}</td>
-                            <td>
-                              <b data-state={quote ? "received" : overdue ? "overdue" : "waiting"}>{responseStatus}</b>
-                            </td>
-                            <td>{quote ? money(quote.total_amount, quote.currency) : "-"}</td>
-                            <td>
-                              <button type="button" onClick={() => openQuoteForm(sourcingBatch.id, supplier.id)}>
-                                {quote ? t("Review / revise", "复核／修订") : t("Manual review", "人工复核")}
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <Empty>
-                  {t(
-                    "Select suppliers in S06, approve the RFQ and download its Excel file to create the response list.",
-                    "请在 S06 选择供应商、批准并下载 RFQ Excel，以建立回传名单。"
-                  )}
-                </Empty>
-              )}
-            </div>
-            {activeForm === "quote" && (
-              <form className="admin-ops-form" onSubmit={submitQuote}>
-                <Field label="RFQ batch">
-                  <select
-                    required
-                    value={quoteForm.rfq_batch_id}
-                    onChange={(e) => openQuoteForm(e.target.value, quoteForm.supplier_id)}
-                  >
-                    <option value="">Select RFQ</option>
-                    {data.rfq_batches.map((rfq) => (
-                      <option key={rfq.id} value={rfq.id}>
-                        {rfq.rfq_code || rfq.title}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Supplier">
-                  <select
-                    required
-                    value={quoteForm.supplier_id}
-                    onChange={(e) => openQuoteForm(quoteForm.rfq_batch_id, e.target.value)}
-                  >
-                    <option value="">Select supplier</option>
-                    {suppliers.map((supplier) => (
-                      <option key={supplier.id} value={supplier.id}>
-                        {supplier.name}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Quote code">
-                  <input
-                    required
-                    value={quoteForm.quote_code}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, quote_code: e.target.value })}
-                  />
-                </Field>
-                <Field label="Currency">
-                  <select
-                    value={quoteForm.currency}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, currency: e.target.value })}
-                  >
-                    <option>USD</option>
-                    <option>CNY</option>
-                    <option>GBP</option>
-                    <option>EUR</option>
-                    <option>HKD</option>
-                  </select>
-                </Field>
-                <section className="quote-return-import wide">
-                  <div className="quote-return-import-heading">
-                    <div>
-                      <span>STEP 1 · SUPPLIER RETURN</span>
-                      <strong>{t("Import the returned RFQ Excel", "导入供应商回传的 RFQ Excel")}</strong>
-                      <small>
-                        {quoteForm.supplier_id
-                          ? t(
-                              `This file will be recorded under ${suppliers.find((row) => row.id === quoteForm.supplier_id)?.name || "the selected supplier"}.`,
-                              `这份文件将录入到 ${suppliers.find((row) => row.id === quoteForm.supplier_id)?.name || "当前供应商"} 名下。`
-                            )
-                          : t("Choose a supplier above first.", "请先在上方选择对应供应商。")}
-                      </small>
-                    </div>
-                    <label className={quoteForm.rfq_batch_id && quoteForm.supplier_id ? "" : "disabled"}>
-                      <input
-                        type="file"
-                        accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                        disabled={!quoteForm.rfq_batch_id || !quoteForm.supplier_id || quoteImportBusy}
-                        onChange={(event) => importSupplierRfq(event.target.files?.[0] || null)}
-                      />
-                      <span>
-                        {quoteImportBusy ? t("Reading Excel...", "正在读取 Excel...") : t("Choose .xlsx", "选择 .xlsx")}
-                      </span>
-                    </label>
-                  </div>
-                  {quoteImport && (
-                    <div className="quote-import-result" data-status={quoteImport.status}>
-                      <strong>{quoteImport.fileName || t("Import check", "导入检查")}</strong>
-                      <span>{quoteImport.message}</span>
-                      {quoteImport.status !== "error" && (
-                        <small>
-                          {t(
-                            `${quoteImport.matched}/${quoteImport.itemCount} items priced · ${money(quoteImport.totalAmount, quoteForm.currency)}`,
-                            `已读取 ${quoteImport.matched}/${quoteImport.itemCount} 个品项 · ${money(quoteImport.totalAmount, quoteForm.currency)}`
-                          )}
-                        </small>
+                      {editingSupplierId && (
+                        <button type="button" onClick={closeSupplierForm}>
+                          {t("Cancel editing", "取消修改")}
+                        </button>
                       )}
                     </div>
-                  )}
-                </section>
-                <div className="quote-line-editor wide">
-                  <div>
-                    <strong>{t("BOM item pricing", "BOM 逐项报价")}</strong>
-                    <span>
-                      {t("Enter the supplier's unit price for every requested item.", "请录入供应商对每个品项的单价。")}
-                    </span>
-                  </div>
+                    <Field label="Supplier name">
+                      <input
+                        required
+                        value={supplierForm.name}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, name: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Supplier code">
+                      <input
+                        value={supplierForm.code}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, code: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Category">
+                      <input
+                        value={supplierForm.category}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, category: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Capabilities">
+                      <input
+                        placeholder="chairs, upholstery, metalwork"
+                        value={supplierForm.capabilities}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, capabilities: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Contact">
+                      <input
+                        value={supplierForm.contact_name}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, contact_name: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Email">
+                      <input
+                        type="email"
+                        required
+                        value={supplierForm.contact_email}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, contact_email: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Phone">
+                      <input
+                        value={supplierForm.phone}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, phone: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Country / city">
+                      <input
+                        value={`${supplierForm.country}${supplierForm.city ? ` / ${supplierForm.city}` : ""}`}
+                        onChange={(e) => {
+                          const [country, city = ""] = e.target.value.split("/");
+                          setSupplierForm({ ...supplierForm, country: country.trim(), city: city.trim() });
+                        }}
+                      />
+                    </Field>
+                    <Field label="Quality score">
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        value={supplierForm.quality_score}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, quality_score: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Reliability">
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        value={supplierForm.reliability_score}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, reliability_score: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Notes" wide>
+                      <textarea
+                        value={supplierForm.notes}
+                        onChange={(e) => setSupplierForm({ ...supplierForm, notes: e.target.value })}
+                      />
+                    </Field>
+                    <div className="admin-ops-form-actions">
+                      <button type="button" onClick={closeSupplierForm} disabled={loading}>
+                        {t("Cancel", "取消")}
+                      </button>
+                      <button className="btn-premium" disabled={loading}>
+                        {editingSupplierId
+                          ? t("Save supplier changes", "保存供应商修改")
+                          : t("Save supplier", "保存供应商")}
+                      </button>
+                    </div>
+                  </form>
+                )}
+                {suppliers.length ? (
                   <div className="admin-table-wrap">
                     <table className="admin-mini-table">
                       <thead>
                         <tr>
-                          <th>#</th>
-                          <th>{t("Item", "品项")}</th>
-                          <th>{t("Qty", "数量")}</th>
-                          <th>{t("Unit price", "单价")}</th>
-                          <th>{t("Line total", "小计")}</th>
+                          <th>Supplier</th>
+                          <th>Capabilities</th>
+                          <th>Contact</th>
+                          <th>Quality</th>
+                          <th>Reliability</th>
+                          <th>{t("Actions", "操作")}</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {quoteLineItems.map((line, index) => (
-                          <tr key={line.item_id}>
-                            <td>{line.item_no}</td>
+                        {suppliers.map((supplier) => (
+                          <tr key={supplier.id}>
                             <td>
-                              <strong>{line.item_name}</strong>
+                              <strong>{supplier.name}</strong>
+                              <br />
+                              <small>{supplier.code || supplier.category || "-"}</small>
                             </td>
+                            <td>{(supplier.capabilities || []).join(", ") || "-"}</td>
                             <td>
-                              {line.quantity} {line.unit}
+                              {supplier.contact_person || "-"}
+                              <br />
+                              <small>{supplier.email || supplier.phone}</small>
                             </td>
+                            <td>{supplier.rating ? Math.round(Number(supplier.rating) * 20) : "-"}</td>
+                            <td>{supplier.reliability_score || "-"}</td>
                             <td>
-                              <input
-                                required
-                                type="number"
-                                min="0.01"
-                                step="0.01"
-                                value={line.unit_price}
-                                onChange={(event) =>
-                                  setQuoteLineItems((current) =>
-                                    current.map((item, itemIndex) =>
-                                      itemIndex === index ? { ...item, unit_price: event.target.value } : item
-                                    )
-                                  )
-                                }
-                              />
-                            </td>
-                            <td>
-                              {money(Number(line.quantity || 0) * Number(line.unit_price || 0), quoteForm.currency)}
+                              <button type="button" onClick={() => openSupplierForm(supplier)}>
+                                {t("Edit details", "修改资料")}
+                              </button>
                             </td>
                           </tr>
                         ))}
                       </tbody>
-                      <tfoot>
-                        <tr>
-                          <th colSpan="3">{t("Comparable total", "可比总价")}</th>
-                          <th>
-                            {money(quoteTotals.weightedUnitPrice, quoteForm.currency)} / {t("unit", "件")}
-                          </th>
-                          <th>{money(quoteTotals.total, quoteForm.currency)}</th>
-                        </tr>
-                      </tfoot>
                     </table>
                   </div>
-                </div>
-                <Field label="MOQ">
-                  <input
-                    type="number"
-                    min="0"
-                    value={quoteForm.moq}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, moq: e.target.value })}
-                  />
-                </Field>
-                <Field label="Lead time (days)">
-                  <input
-                    required
-                    type="number"
-                    min="1"
-                    value={quoteForm.lead_time_days}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, lead_time_days: e.target.value })}
-                  />
-                </Field>
-                <Field label="Payment terms">
-                  <input
-                    value={quoteForm.payment_terms}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, payment_terms: e.target.value })}
-                  />
-                </Field>
-                <Field label="Valid until">
-                  <input
-                    type="date"
-                    value={quoteForm.validity_until}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, validity_until: e.target.value })}
-                  />
-                </Field>
-                <Field label="Material confirmation">
-                  <input
-                    value={quoteForm.material_confirmation}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, material_confirmation: e.target.value })}
-                  />
-                </Field>
-                <Field label="Risk notes">
-                  <input
-                    value={quoteForm.risk_notes}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, risk_notes: e.target.value })}
-                  />
-                </Field>
-                <Field label={t("Internal notes", "内部备注")} wide>
-                  <textarea
-                    value={quoteForm.notes}
-                    onChange={(event) => setQuoteForm({ ...quoteForm, notes: event.target.value })}
-                  />
-                </Field>
-                <div className="admin-ops-form-actions">
+                ) : (
+                  <Empty>No suppliers yet. Add the first supplier before creating an RFQ.</Empty>
+                )}
+              </StageSection>
+
+              <StageSection
+                stage="S06"
+                panelId="workflow-sourcing-prepare"
+                tabId="workflow-sourcing-tab-prepare"
+                title={t("Suppliers and inquiry", "供应商与询价单")}
+                description={t(
+                  "Only checked recipients will receive this inquiry.",
+                  "请核实供应商和邮箱，只向勾选的收件人发送。"
+                )}
+                actions={
                   <button
                     type="button"
                     onClick={() => {
                       setActiveForm("");
-                      setQuoteImport(null);
-                      setQuoteFile(null);
+                      setShowSupplierDirectory(true);
+                      focusSourcing("buy-directory");
                     }}
-                    disabled={loading || quoteImportBusy}
                   >
-                    {t("Cancel", "取消")}
+                    {t("Manage suppliers", "管理供应商")}
                   </button>
-                  {quoteSaveBlockReason && <small className="admin-form-hint error">{quoteSaveBlockReason}</small>}
-                  <button
-                    className="btn-premium"
-                    disabled={loading || quoteImportBusy || !quoteCanSave}
-                    title={
-                      quoteSaveBlockReason ||
-                      t("Save this supplier return for comparison.", "保存供应商回传并进入比价。")
-                    }
-                  >
-                    {t("Save supplier return", "保存供应商回传")}
+                }
+                wide
+                hidden={sourcingView !== "prepare" || showSupplierDirectory}
+                className="sourcing-next-panel sourcing-next-prepare-panel"
+              >
+                {!sourcingBatch ? (
+                  <button className="buy-secondary" type="button" onClick={() => onNavigateFlow?.("intake")}>
+                    {t("Create inquiry in order intake", "返回接收客户订单，建立询价单")}
                   </button>
-                </div>
-              </form>
-            )}
-            <AiQuoteComparison
-              lang={lang}
-              project={project}
-              supabaseClient={supabaseClient}
-              batches={data.rfq_batches}
-              quotes={data.supplier_quotes}
-              projectFiles={data.project_files}
-              autoAnalyzeToken={quoteAutoAnalyzeToken}
-              onChanged={loadData}
-              displayMode="hierarchical"
-            />
-          </StageSection>
-
-          <StageSection
-            stage="S08"
-            panelId="workflow-sourcing-decide"
-            tabId="workflow-sourcing-tab-decide"
-            title="Cho supplier decision"
-            status={
-              selectedQuote
-                ? "approved"
-                : quoteAnalysisReady
-                  ? "needs review"
-                  : t("Waiting for comparison", "等待报价比较")
-            }
-            description={t(
-              "Review comparable terms and approve the winning supplier.",
-              "审核可比较的商务条件，并批准中选供应商。"
-            )}
-            wide
-            hidden={sourcingView !== "decide"}
-            className="sourcing-next-panel sourcing-next-decision-panel"
-          >
-            {sourcingScoredQuotes.length > 0 && !quoteAnalysisReady && !selectedQuote && (
-              <Notice tone="error">
-                {t(
-                  "Run the S07 quotation comparison before Cho approves the winning supplier.",
-                  "请先在 S07 运行报价比较，再由 Cho 批准最终供应商。"
+                ) : (
+                  <AiRfqWorkspace
+                    key={sourcingBatch.id}
+                    batch={sourcingBatch}
+                    sentIds={sentIds}
+                    replyIds={replyIds}
+                    locked={Boolean(projectWinner)}
+                    onProgress={setRelease}
+                    onSent={() => openSourcing("collect", "buy-collect")}
+                    lang={lang}
+                    project={project}
+                    supabaseClient={supabaseClient}
+                    projectFiles={data.project_files}
+                    intakeFiles={data.intake_files}
+                    intakeJobs={data.intake_jobs.filter(activeProjectJob)}
+                    specifications={project?.specifications || []}
+                    suppliers={suppliers}
+                    onChanged={loadData}
+                  />
                 )}
-              </Notice>
-            )}
-            {sourcingScoredQuotes.length ? (
-              <div className="admin-ops-quote-cards">
-                {sourcingScoredQuotes.map((quote, index) => (
-                  <article
-                    key={quote.id}
-                    className={[
-                      quote.status === "selected" ? "selected" : "",
-                      quote.id === recommendedQuoteId ? "recommended" : ""
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                  >
-                    <span>{quoteAnalysisReady ? `Rank #${index + 1}` : t("Rank pending", "等待排名")}</span>
-                    <h4>{quote.supplier_name || quote.suppliers?.name}</h4>
-                    <strong>{money(quote.unit_price, quote.currency)} / unit</strong>
-                    <p>
-                      {quote.lead_time_days} days · score {quote.comparisonScore}
-                    </p>
-                    {quote.id === recommendedQuoteId && <small>{t("Recommended best value", "推荐综合最优")}</small>}
-                    <button
-                      className="btn-premium"
-                      disabled={loading || quote.status === "selected" || !quoteAnalysisReady}
-                      onClick={() => selectQuote(quote)}
-                    >
-                      {quote.status === "selected"
-                        ? t("Selected", "已选择")
-                        : quote.id === recommendedQuoteId
-                          ? t("Approve recommendation", "批准推荐")
-                          : t("Approve supplier", "批准该供应商")}
+              </StageSection>
+
+              <StageSection
+                stage="S07"
+                panelId="workflow-sourcing-collect"
+                tabId="workflow-sourcing-tab-collect"
+                title={t("Supplier replies", "回收供应商报价")}
+                description={t(
+                  "Upload returned Excel files together. Comparison starts after two suppliers reply.",
+                  "可一次上传多份 Excel。收到两家报价后自动比价。"
+                )}
+                wide
+                hidden={sourcingView !== "collect" || showSupplierDirectory}
+                className="sourcing-next-panel sourcing-next-collect-panel"
+              >
+                {!trackedIds.length && !projectWinner && (
+                  <div className="buy-inline">
+                    <span>
+                      {t("Send the inquiry or record manual delivery first.", "请先发送询价单，已自行发信的请先登记。")}
+                    </span>
+                    <button type="button" className="buy-secondary" onClick={() => openSourcing("prepare")}>
+                      {t("Go to inquiry", "前往发送询价")}
                     </button>
-                  </article>
-                ))}
-              </div>
-            ) : (
-              <Empty>
-                <p>
-                  {t(
-                    "Collect supplier quotations and complete the comparison before making a decision.",
-                    "请先收集供应商报价并完成比价，再进行选择。"
-                  )}
-                </p>
-                <button type="button" onClick={() => setSourcingView("collect")}>
-                  {t("Go to quote collection", "前往收集报价")}
-                </button>
-              </Empty>
-            )}
-          </StageSection>
-        </div>
-        <div className="sourcing-next-disclosures">
-          <details open>
-            <summary>
-              <span>
-                <strong>{t("RFQ and quote records", "询价与报价文件")}</strong>
-                <small>
-                  {t(
-                    `${data.project_files.filter((file) => ["rfq_document", "rfq_dispatch", "rfq_excel", "rfq_pdf", "supplier_quote", "quote_analysis"].includes(file.file_group)).length} traceable records`,
-                    `${data.project_files.filter((file) => ["rfq_document", "rfq_dispatch", "rfq_excel", "rfq_pdf", "supplier_quote", "quote_analysis"].includes(file.file_group)).length} 份可追溯记录`
-                  )}
-                </small>
-              </span>
-              <b aria-hidden="true">›</b>
-            </summary>
-            <div className="sourcing-next-record-list">
-              {data.project_files
-                .filter((file) =>
-                  ["rfq_document", "rfq_dispatch", "rfq_excel", "rfq_pdf", "supplier_quote", "quote_analysis"].includes(
-                    file.file_group
-                  )
-                )
-                .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
-                .map((file) => (
-                  <div key={file.id}>
-                    <span>{String(file.file_group || "FILE").replaceAll("_", " ")}</span>
-                    <strong>{file.file_name || "-"}</strong>
-                    <small>{shortDate(file.created_at)}</small>
-                    {["rfq_excel", "rfq_pdf"].includes(file.file_group) && (
-                      <button type="button" disabled={Boolean(openingRfqFile)} onClick={() => reopenRfqFile(file)}>
-                        {t("Download", "下载文件")}
-                      </button>
+                  </div>
+                )}
+                {!!trackedIds.length && (
+                  <>
+                    {!projectWinner && (
+                      <section className="bulk-quote-intake" id="buy-collect" tabIndex={-1}>
+                        <label
+                          className={
+                            canCollect && !sourcingBusy ? "bulk-quote-dropzone" : "bulk-quote-dropzone disabled"
+                          }
+                        >
+                          <input
+                            type="file"
+                            multiple
+                            accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                            disabled={!canCollect || sourcingBusy}
+                            onChange={(event) => {
+                              recordBulkSupplierQuotes(event.target.files);
+                              event.target.value = "";
+                            }}
+                          />
+                          <strong>
+                            {bulkQuoteBusy
+                              ? t("We are reading quotations...", "正在读取报价……")
+                              : t("Upload supplier workbooks", "上传回传报价表")}
+                          </strong>
+                          <small>{t("Excel .xlsx · up to 15 MB each", "Excel .xlsx · 每份不超过 15 MB")}</small>
+                        </label>
+                        {bulkQuoteResults.length > 0 && (
+                          <div className="bulk-quote-results">
+                            {bulkQuoteResults.map((result, index) => (
+                              <article key={`${result.fileName}-${index}`} data-status={result.status}>
+                                <div>
+                                  <strong>{result.fileName}</strong>
+                                  <span>{result.supplierName || result.message}</span>
+                                </div>
+                                <b>
+                                  {result.status === "saved"
+                                    ? money(result.totalAmount, result.currency)
+                                    : result.status === "processing"
+                                      ? t("Reading...", "读取中……")
+                                      : result.status === "error"
+                                        ? t("Needs review", "需要复核")
+                                        : t("Queued", "等待处理")}
+                                </b>
+                                {result.supplierName && <small>{result.message}</small>}
+                              </article>
+                            ))}
+                          </div>
+                        )}
+                      </section>
                     )}
-                  </div>
-                ))}
-              {!data.project_files.some((file) =>
-                ["rfq_document", "rfq_dispatch", "rfq_excel", "rfq_pdf", "supplier_quote", "quote_analysis"].includes(
-                  file.file_group
-                )
-              ) && <Empty>{t("No sourcing records yet.", "当前还没有采购文件记录。")}</Empty>}
+                    <div className="buy-tracker">
+                      <div className="buy-inline">
+                        <strong>{t("Responses", "回传进度")}</strong>
+                        <span>
+                          {t("Due", "截止")} {shortDate(sourcingBatch?.due_at)}
+                        </span>
+                      </div>
+                      {invitedSuppliers.map((supplier) => {
+                        const quote = sourcingLatestQuotes.find((q) => q.supplier_id === supplier.id);
+                        const overdue =
+                          sentIds.includes(supplier.id) &&
+                          sourcingBatch.due_at &&
+                          new Date(sourcingBatch.due_at) < new Date();
+                        return (
+                          <div className="buy-reply" key={supplier.id}>
+                            <span>
+                              <strong>{supplier.name}</strong>
+                              <small>{supplierEmail(supplier)}</small>
+                            </span>
+                            <span>
+                              {quote
+                                ? money(quote.total_amount, quote.currency)
+                                : overdue
+                                  ? t("Overdue", "已逾期")
+                                  : t("Awaiting reply", "待回传")}
+                            </span>
+                            {!projectWinner && (
+                              <button
+                                type="button"
+                                className="buy-secondary"
+                                disabled={sourcingBusy}
+                                aria-label={t(`Review ${supplier.name}`, `复核 ${supplier.name}`)}
+                                onClick={() => openQuoteForm(sourcingBatch.id, supplier.id)}
+                              >
+                                {quote ? t("Review", "复核") : t("Import", "单独导入")}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    {activeForm === "quote" && !projectWinner && (
+                      <form id="buy-revise" tabIndex={-1} className="admin-ops-form" onSubmit={submitQuote}>
+                        <strong className="wide">
+                          {invitedSuppliers.find((row) => row.id === quoteForm.supplier_id)?.name} ·{" "}
+                          {sourcingBatch.rfq_code}
+                        </strong>
+                        <Field label="Quote code">
+                          <input
+                            required
+                            value={quoteForm.quote_code}
+                            onChange={(e) => setQuoteForm({ ...quoteForm, quote_code: e.target.value })}
+                          />
+                        </Field>
+                        <Field label="Currency">
+                          <select
+                            value={quoteForm.currency}
+                            onChange={(e) => setQuoteForm({ ...quoteForm, currency: e.target.value })}
+                          >
+                            <option>USD</option>
+                            <option>CNY</option>
+                            <option>GBP</option>
+                            <option>EUR</option>
+                            <option>HKD</option>
+                          </select>
+                        </Field>
+                        <section className="quote-return-import wide">
+                          <div className="quote-return-import-heading">
+                            <div>
+                              <span>STEP 1 · SUPPLIER RETURN</span>
+                              <strong>{t("Import the returned RFQ Excel", "导入供应商回传的 RFQ Excel")}</strong>
+                              <small>
+                                {quoteForm.supplier_id
+                                  ? t(
+                                      `This file will be recorded under ${suppliers.find((row) => row.id === quoteForm.supplier_id)?.name || "the selected supplier"}.`,
+                                      `这份文件将录入到 ${suppliers.find((row) => row.id === quoteForm.supplier_id)?.name || "当前供应商"} 名下。`
+                                    )
+                                  : t("Choose a supplier above first.", "请先在上方选择对应供应商。")}
+                              </small>
+                            </div>
+                            <label className={quoteForm.rfq_batch_id && quoteForm.supplier_id ? "" : "disabled"}>
+                              <input
+                                type="file"
+                                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                                disabled={!quoteForm.rfq_batch_id || !quoteForm.supplier_id || quoteImportBusy}
+                                onChange={(event) => importSupplierRfq(event.target.files?.[0] || null)}
+                              />
+                              <span>
+                                {quoteImportBusy
+                                  ? t("Reading Excel...", "正在读取 Excel...")
+                                  : t("Choose .xlsx", "选择 .xlsx")}
+                              </span>
+                            </label>
+                          </div>
+                          {quoteImport && (
+                            <div className="quote-import-result" data-status={quoteImport.status}>
+                              <strong>{quoteImport.fileName || t("Import check", "导入检查")}</strong>
+                              <span>{quoteImport.message}</span>
+                              {quoteImport.status !== "error" && (
+                                <small>
+                                  {t(
+                                    `${quoteImport.matched}/${quoteImport.itemCount} items priced · ${money(quoteImport.totalAmount, quoteForm.currency)}`,
+                                    `已读取 ${quoteImport.matched}/${quoteImport.itemCount} 个品项 · ${money(quoteImport.totalAmount, quoteForm.currency)}`
+                                  )}
+                                </small>
+                              )}
+                            </div>
+                          )}
+                        </section>
+                        <div className="quote-line-editor wide">
+                          <div>
+                            <strong>{t("BOM item pricing", "BOM 逐项报价")}</strong>
+                            <span>
+                              {t(
+                                "Enter the supplier's unit price for every requested item.",
+                                "请录入供应商对每个品项的单价。"
+                              )}
+                            </span>
+                          </div>
+                          <div className="admin-table-wrap">
+                            <table className="admin-mini-table">
+                              <thead>
+                                <tr>
+                                  <th>#</th>
+                                  <th>{t("Item", "品项")}</th>
+                                  <th>{t("Qty", "数量")}</th>
+                                  <th>{t("Unit price", "单价")}</th>
+                                  <th>{t("Line total", "小计")}</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {quoteLineItems.map((line, index) => (
+                                  <tr key={line.item_id}>
+                                    <td>{line.item_no}</td>
+                                    <td>
+                                      <strong>{line.item_name}</strong>
+                                    </td>
+                                    <td>
+                                      {line.quantity} {line.unit}
+                                    </td>
+                                    <td>
+                                      <input
+                                        required
+                                        type="number"
+                                        min="0.01"
+                                        step="0.01"
+                                        value={line.unit_price}
+                                        onChange={(event) =>
+                                          setQuoteLineItems((current) =>
+                                            current.map((item, itemIndex) =>
+                                              itemIndex === index ? { ...item, unit_price: event.target.value } : item
+                                            )
+                                          )
+                                        }
+                                      />
+                                    </td>
+                                    <td>
+                                      {money(
+                                        Number(line.quantity || 0) * Number(line.unit_price || 0),
+                                        quoteForm.currency
+                                      )}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                              <tfoot>
+                                <tr>
+                                  <th colSpan="3">{t("Comparable total", "可比总价")}</th>
+                                  <th>
+                                    {money(quoteTotals.weightedUnitPrice, quoteForm.currency)} / {t("unit", "件")}
+                                  </th>
+                                  <th>{money(quoteTotals.total, quoteForm.currency)}</th>
+                                </tr>
+                              </tfoot>
+                            </table>
+                          </div>
+                        </div>
+                        <Field label="MOQ">
+                          <input
+                            type="number"
+                            min="0"
+                            value={quoteForm.moq}
+                            onChange={(e) => setQuoteForm({ ...quoteForm, moq: e.target.value })}
+                          />
+                        </Field>
+                        <Field label="Lead time (days)">
+                          <input
+                            required
+                            type="number"
+                            min="1"
+                            value={quoteForm.lead_time_days}
+                            onChange={(e) => setQuoteForm({ ...quoteForm, lead_time_days: e.target.value })}
+                          />
+                        </Field>
+                        <Field label="Payment terms">
+                          <input
+                            value={quoteForm.payment_terms}
+                            onChange={(e) => setQuoteForm({ ...quoteForm, payment_terms: e.target.value })}
+                          />
+                        </Field>
+                        <Field label="Valid until">
+                          <input
+                            type="date"
+                            value={quoteForm.validity_until}
+                            onChange={(e) => setQuoteForm({ ...quoteForm, validity_until: e.target.value })}
+                          />
+                        </Field>
+                        <Field label="Material confirmation">
+                          <input
+                            value={quoteForm.material_confirmation}
+                            onChange={(e) => setQuoteForm({ ...quoteForm, material_confirmation: e.target.value })}
+                          />
+                        </Field>
+                        <Field label="Risk notes">
+                          <input
+                            value={quoteForm.risk_notes}
+                            onChange={(e) => setQuoteForm({ ...quoteForm, risk_notes: e.target.value })}
+                          />
+                        </Field>
+                        <Field label={t("Internal notes", "内部备注")} wide>
+                          <textarea
+                            value={quoteForm.notes}
+                            onChange={(event) => setQuoteForm({ ...quoteForm, notes: event.target.value })}
+                          />
+                        </Field>
+                        <div className="admin-ops-form-actions">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveForm("");
+                              setQuoteImport(null);
+                              setQuoteFile(null);
+                            }}
+                            disabled={loading || quoteImportBusy}
+                          >
+                            {t("Cancel", "取消")}
+                          </button>
+                          {quoteSaveBlockReason && (
+                            <small className="admin-form-hint error">{quoteSaveBlockReason}</small>
+                          )}
+                          <button
+                            className="btn-premium"
+                            disabled={loading || quoteImportBusy || !quoteCanSave}
+                            title={
+                              quoteSaveBlockReason ||
+                              t("Save this supplier return for comparison.", "保存供应商回传并进入比价。")
+                            }
+                          >
+                            {t("Save supplier return", "保存供应商回传")}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </>
+                )}
+              </StageSection>
+
+              <StageSection
+                stage="S08"
+                panelId="workflow-sourcing-decide"
+                tabId="workflow-sourcing-tab-decide"
+                title={selectedQuote ? t("Order summary", "中选订单摘要") : t("Compare and confirm", "比价与确认订单")}
+                description={
+                  !selectedQuote &&
+                  t(
+                    "Check totals, lead time and risks before confirming.",
+                    "结合总价、交期和风险选择供应商，推荐结果仅供参考。"
+                  )
+                }
+                wide
+                hidden={sourcingView !== "decide" || showSupplierDirectory}
+                className="sourcing-next-panel sourcing-next-decision-panel"
+              >
+                {sourcingBatch ? (
+                  <AiQuoteComparison
+                    key={sourcingBatch.id}
+                    lang={lang}
+                    project={project}
+                    supabaseClient={supabaseClient}
+                    batch={sourcingBatch}
+                    batchQuotes={sourcingLatestQuotes}
+                    result={comparison}
+                    projectFiles={data.project_files}
+                    autoAnalyzeToken={quoteAutoAnalyzeToken}
+                    onChanged={loadData}
+                    candidateId={candidateId}
+                    onCandidate={setCandidateId}
+                    onConfirm={selectQuote}
+                    onCollect={() => openSourcing("collect")}
+                    selected={selectedQuote}
+                    locked={Boolean(loading || projectWinner || bulkQuoteBusy || quoteImportBusy)}
+                    onBusy={setComparing}
+                  />
+                ) : (
+                  <Empty>{t("Create the inquiry in order intake first.", "请先在接收客户订单页建立询价单。")}</Empty>
+                )}
+              </StageSection>
             </div>
-          </details>
-          <details>
-            <summary>
-              <span>
-                <strong>{t("Sourcing activity", "采购活动记录")}</strong>
-                <small>
-                  {t(
-                    `${data.workflow_events.filter((event) => ["S06", "S07", "S08"].includes(event.stage_id)).length} events`,
-                    `${data.workflow_events.filter((event) => ["S06", "S07", "S08"].includes(event.stage_id)).length} 条事件`
+            <div className="sourcing-next-disclosures">
+              <details>
+                <summary>
+                  <span>
+                    <strong>{t("RFQ and quote records", "询价与报价文件")}</strong>
+                    <small>{t(`${records.length} records`, `${records.length} 份记录`)}</small>
+                  </span>
+                  <b aria-hidden="true">›</b>
+                </summary>
+                <div className="sourcing-next-record-list">
+                  {records.map((file) => (
+                    <div key={file.id}>
+                      <span>{String(file.file_group || "FILE").replaceAll("_", " ")}</span>
+                      <strong>{file.file_name || "-"}</strong>
+                      <small>{shortDate(file.created_at)}</small>
+                      {file.file_path && ["rfq_excel", "rfq_pdf", "supplier_quote"].includes(file.file_group) && (
+                        <button type="button" disabled={Boolean(openingRfqFile)} onClick={() => reopenRfqFile(file)}>
+                          {t("Download", "下载文件")}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {!records.length && <Empty>{t("No sourcing records yet.", "当前还没有采购文件记录。")}</Empty>}
+                </div>
+              </details>
+              <details>
+                <summary>
+                  <span>
+                    <strong>{t("Sourcing activity", "采购活动记录")}</strong>
+                    <small>
+                      {t(
+                        `${data.workflow_events.filter((event) => ["S06", "S07", "S08"].includes(event.stage_id)).length} events`,
+                        `${data.workflow_events.filter((event) => ["S06", "S07", "S08"].includes(event.stage_id)).length} 条事件`
+                      )}
+                    </small>
+                  </span>
+                  <b aria-hidden="true">›</b>
+                </summary>
+                <div className="sourcing-next-record-list">
+                  {data.workflow_events
+                    .filter((event) => ["S06", "S07", "S08"].includes(event.stage_id))
+                    .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
+                    .map((event) => (
+                      <div key={event.id}>
+                        <span>{event.stage_id}</span>
+                        <strong>
+                          {lang === "Cn" ? event.message_cn || event.message_en : event.message_en || event.message_cn}
+                        </strong>
+                        <small>{shortDate(event.created_at)}</small>
+                      </div>
+                    ))}
+                  {!data.workflow_events.some((event) => ["S06", "S07", "S08"].includes(event.stage_id)) && (
+                    <Empty>{t("No sourcing activity yet.", "当前还没有采购活动记录。")}</Empty>
                   )}
-                </small>
-              </span>
-              <b aria-hidden="true">›</b>
-            </summary>
-            <div className="sourcing-next-record-list">
-              {data.workflow_events
-                .filter((event) => ["S06", "S07", "S08"].includes(event.stage_id))
-                .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
-                .map((event) => (
-                  <div key={event.id}>
-                    <span>{event.stage_id}</span>
-                    <strong>
-                      {lang === "Cn" ? event.message_cn || event.message_en : event.message_en || event.message_cn}
-                    </strong>
-                    <small>{shortDate(event.created_at)}</small>
-                  </div>
-                ))}
-              {!data.workflow_events.some((event) => ["S06", "S07", "S08"].includes(event.stage_id)) && (
-                <Empty>{t("No sourcing activity yet.", "当前还没有采购活动记录。")}</Empty>
-              )}
+                </div>
+              </details>
             </div>
-          </details>
-        </div>
+          </>
+        )}
       </div>
     );
   }

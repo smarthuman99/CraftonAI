@@ -6,13 +6,14 @@ import { isImageReference, resolveRfqReference } from "../../shared/rfqReference
 import { isUnconfirmed, rfqReviewWarnings } from "../../shared/rfqValidation.mjs";
 import { commercialField, quotationDue } from "../../shared/rfqPresentation.mjs";
 
+import { canInvite, supplierEmail } from "../../shared/rfqRecipients.mjs";
 import { callWorkflowAi } from "./workflowAiClient.js";
 
 function withQuotationTerms(document, form) {
   const values = { currency: form.currency, dueAt: quotationDue(form.dueAt) };
   return {
     ...document,
-    commercialRequirements: document.commercialRequirements.map((row) =>
+    commercialRequirements: (document.commercialRequirements || []).map((row) =>
       commercialField(row) ? { ...row, value: values[commercialField(row)] } : row
     )
   };
@@ -48,22 +49,28 @@ export default function AiRfqWorkspace({
   lang,
   project,
   supabaseClient,
-  batches = [],
+  batch,
+  sentIds,
+  replyIds,
+  locked,
+  onProgress,
+  onSent,
   projectFiles = [],
   intakeFiles = [],
   intakeJobs = [],
   specifications = [],
   suppliers = [],
-  onChanged,
-  displayMode = "standard"
+  onChanged
 }) {
   const zh = lang === "Cn";
   const t = (en, cn) => (zh ? cn : en);
-  const hierarchical = displayMode === "hierarchical";
-  const [document, setDocument] = useState(null);
-  const [generation, setGeneration] = useState(null);
-  const [activeBatchId, setActiveBatchId] = useState(null);
-  const [status, setStatus] = useState("draft");
+
+  const [document, setDocument] = useState(batch.payload?.document || null);
+  const [generation, setGeneration] = useState(batch.payload?.generation || null);
+  const [status, setStatus] = useState(batch.status);
+  const [search, setSearch] = useState("");
+  const [manual, setManual] = useState(false);
+  const [unrecorded, setUnrecorded] = useState(null);
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
   const [dispatchService, setDispatchService] = useState(null);
@@ -71,37 +78,21 @@ export default function AiRfqWorkspace({
   const [attachmentErrors, setAttachmentErrors] = useState({});
   const [attachmentRetry, setAttachmentRetry] = useState(0);
   const reviewWarnings = useMemo(() => (document ? rfqReviewWarnings(document) : []), [document]);
-  const [form, setForm] = useState({ title: "", dueAt: futureInput(), currency: "USD", notes: "", supplierIds: [] });
-  const autoUpgradeRef = useRef("");
-  const activeProjectRef = useRef("");
-  const [savedBatches, setSavedBatches] = useState({});
-  const [savedFiles, setSavedFiles] = useState([]);
-  const projectBatches = useMemo(
-    () =>
-      Array.from(
-        new Map(
-          [...batches, ...Object.values(savedBatches)]
-            .filter((row) => row.project_id === project.id)
-            .map((row) => [row.id, row])
-        ).values()
-      ).sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)),
-    [batches, savedBatches, project.id]
-  );
+  const [form, setForm] = useState(() => {
+    const due = batch.due_at ? new Date(batch.due_at) : null;
+    if (due) due.setMinutes(due.getMinutes() - due.getTimezoneOffset());
+    return {
+      title: batch.title || "",
+      dueAt: due ? due.toISOString().slice(0, 16) : futureInput(),
+      currency: batch.currency || "USD",
+      notes: batch.notes || "",
+      supplierIds: batch.supplier_ids || []
+    };
+  });
+  const autoUpgradeRef = useRef(false);
   const currentProjectFiles = useMemo(
-    () =>
-      Array.from(
-        new Map(
-          [...projectFiles, ...savedFiles].filter((row) => row.project_id === project.id).map((row) => [row.id, row])
-        ).values()
-      ),
-    [projectFiles, savedFiles, project.id]
-  );
-  const exportedFiles = useMemo(
-    () =>
-      currentProjectFiles
-        .filter((file) => ["rfq_excel", "rfq_pdf"].includes(file.file_group))
-        .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)),
-    [currentProjectFiles]
+    () => projectFiles.filter((file) => file.project_id === project.id),
+    [projectFiles, project.id]
   );
   const currentIntakeJobs = useMemo(
     () => intakeJobs.filter((row) => row.project_id === project.id),
@@ -115,31 +106,6 @@ export default function AiRfqWorkspace({
     () => specifications.filter((row) => row.project_id === project.id),
     [specifications, project.id]
   );
-  const suggestedSupplierIds = useMemo(() => {
-    const requirement = (project.items || [])
-      .flatMap((item) => [item.typeEn, item.typeCn, item.materialEn, item.materialCn, item.finish])
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase();
-    const ranked = suppliers
-      .filter((supplier) => supplier.is_active !== false && supplier.status !== "inactive")
-      .filter((supplier) => supplier.email || supplier.contact_email)
-      .map((supplier) => {
-        const tags = [supplier.category, ...(supplier.categories || []), ...(supplier.capabilities || [])]
-          .filter(Boolean)
-          .map((tag) => String(tag).toLowerCase());
-        const matchScore = tags.reduce(
-          (score, tag) =>
-            score + (requirement.includes(tag) || (tag.includes("sofa") && requirement.includes("sofa")) ? 1 : 0),
-          0
-        );
-        return { supplier, matchScore, rating: Number(supplier.rating || supplier.quality_score || 0) };
-      })
-      .sort((a, b) => b.matchScore - a.matchScore || b.rating - a.rating);
-    const matched = ranked.filter((row) => row.matchScore > 0);
-    return (matched.length ? matched : ranked).slice(0, 3).map((row) => row.supplier.id);
-  }, [project.items, suppliers]);
-
   const sourceFiles = useMemo(() => {
     const rows = [
       ...currentIntakeFiles.map((file) => ({
@@ -173,48 +139,47 @@ export default function AiRfqWorkspace({
     return rows.filter((file) => file.name && !seen.has(file.name) && seen.add(file.name));
   }, [currentIntakeFiles, currentProjectFiles]);
 
-  const versions = useMemo(
-    () => currentProjectFiles.filter((file) => file.file_group === "rfq_document"),
-    [currentProjectFiles]
+  const sent = new Set([...sentIds, ...replyIds]);
+  const frozen = Boolean(sent.size || locked || unrecorded);
+  const selectedSuppliers = suppliers.filter((s) => form.supplierIds.includes(s.id) && !sent.has(s.id) && canInvite(s));
+  const recipientIds = selectedSuppliers.map((s) => s.id);
+  const available = suppliers.filter((s) => !sent.has(s.id) && canInvite(s));
+  const filtered = available.filter((s) =>
+    [s.name, s.code, supplierEmail(s), ...(s.capabilities || [])]
+      .join(" ")
+      .toLowerCase()
+      .includes(search.trim().toLowerCase())
   );
-  const selectedSuppliers = suppliers.filter((supplier) => form.supplierIds.includes(supplier.id));
   const highWarnings = reviewWarnings.filter((warning) => warning.severity === "high").length;
-
+  const direct = dispatchService?.configured && dispatchService.workbook && !manual;
+  const currentExcel =
+    status !== "draft" &&
+    currentProjectFiles.find(
+      (file) =>
+        file.file_group === "rfq_excel" &&
+        file.payload?.rfq_batch_id === batch.id &&
+        file.file_path &&
+        Number(file.payload?.document_version) === Number(batch.payload?.version)
+    );
+  const duplicateEmail =
+    new Set(selectedSuppliers.map((s) => supplierEmail(s).toLowerCase())).size !== recipientIds.length;
+  const manualReady = Boolean(!direct && currentExcel && recipientIds.length);
+  const tooMany = direct && recipientIds.length > 20;
+  const expired = !manualReady && form.dueAt && Date.parse(form.dueAt) < Date.now();
   useEffect(() => {
-    if (activeProjectRef.current === project.id) return;
-    activeProjectRef.current = project.id;
-    setDocument(null);
-    setGeneration(null);
-    setActiveBatchId(null);
-    setStatus("draft");
-    setMessage("");
-    setDispatchService(null);
-    setAttachmentUrls({});
-    setAttachmentErrors({});
-    autoUpgradeRef.current = "";
-    setForm({ title: "", dueAt: futureInput(), currency: "USD", notes: "", supplierIds: suggestedSupplierIds });
-  }, [project.id]);
-
+    onProgress({
+      batchId: batch.id,
+      pending: document ? recipientIds.length : 0,
+      manualReady,
+      manual: !direct,
+      busy: Boolean(busy)
+    });
+  }, [batch.id, document, recipientIds.length, direct, manualReady, busy, onProgress]);
   useEffect(() => {
-    if (!activeBatchId && !form.supplierIds.length && suggestedSupplierIds.length) {
-      setForm((current) => ({ ...current, supplierIds: suggestedSupplierIds }));
-    }
-  }, [activeBatchId, form.supplierIds.length, suggestedSupplierIds]);
-
-  useEffect(() => {
-    if (document || busy === "generate") return;
-    const saved = projectBatches.find((batch) => batch.payload?.document);
-    if (saved) {
-      loadBatch(saved);
-      return;
-    }
-    const legacy = projectBatches.find((batch) => ["draft", "approved"].includes(batch.status));
-    const upgradeKey = legacy ? `${project.id}:${legacy.id}` : "";
-    if (legacy && autoUpgradeRef.current !== upgradeKey) {
-      autoUpgradeRef.current = upgradeKey;
-      generate(legacy);
-    }
-  }, [busy, document, project.id, projectBatches]);
+    if (document || autoUpgradeRef.current || frozen) return;
+    autoUpgradeRef.current = true;
+    generate();
+  }, [batch.id, document, frozen]);
 
   useEffect(() => {
     let active = true;
@@ -290,64 +255,41 @@ export default function AiRfqWorkspace({
         dueAt: form.dueAt,
         notes: [project.additionalOrderNotes, form.notes].filter(Boolean).join("\n")
       },
-      items: project.items || [],
+      items: project.items?.length
+        ? project.items
+        : (batch.payload?.items || []).map((item) => ({
+            typeEn: item.item,
+            quantity: item.quantity,
+            dimensionsText: item.dimensions,
+            materialEn: item.material,
+            tolerance: item.tolerance,
+            hardware: item.hardware,
+            fireStandard: item.fire_standard,
+            finish: item.finish,
+            color: item.color,
+            notesEn: item.notes
+          })),
       files: sourceFiles,
       specifications: currentSpecifications,
       intake: currentIntakeJobs[0]?.result_json || currentIntakeJobs[0] || {}
     };
   }
 
-  async function generate(targetBatch = null) {
+  async function generate() {
     setBusy("generate");
     setMessage("");
     try {
       const result = await post({ action: "generate_rfq", context: context() });
-      const targetSupplierIds = targetBatch?.supplier_ids?.length ? targetBatch.supplier_ids : suggestedSupplierIds;
-      const due = targetBatch?.due_at ? new Date(targetBatch.due_at) : null;
-      if (due) due.setMinutes(due.getMinutes() - due.getTimezoneOffset());
-      const nextForm = {
-        title: targetBatch?.title || (zh ? result.document.titleCn : result.document.titleEn),
-        dueAt: due ? due.toISOString().slice(0, 16) : form.dueAt,
-        currency: targetBatch?.currency || form.currency,
-        notes: targetBatch?.notes || form.notes,
-        supplierIds: targetSupplierIds
-      };
-      const generated = withQuotationTerms(result.document, nextForm);
+      const generated = withQuotationTerms(result.document, form);
+      await persist("draft", generated, result.generation);
       setDocument(generated);
       setGeneration(result.generation);
-      setActiveBatchId(targetBatch?.id || null);
-      setStatus("draft");
-      setForm(nextForm);
-      await persist("draft", {
-        document: generated,
-        generation: result.generation,
-        activeBatchId: targetBatch?.id || null,
-        form: nextForm
-      });
-      setMessage(
-        t(
-          "RFQ draft generated and saved. Reopen it from RFQ history.",
-          "询价草稿已生成并自动保存，关闭后可从询价版本记录再次打开。"
-        )
-      );
-      await onChanged?.();
+      await onChanged();
     } catch (error) {
       setMessage(error.message || String(error));
     } finally {
       setBusy("");
     }
-  }
-
-  function nextVersion(batchId) {
-    return (
-      Math.max(
-        0,
-        Number(projectBatches.find((row) => row.id === batchId)?.payload?.version || 0),
-        ...versions
-          .filter((file) => file.payload?.rfq_batch_id === batchId)
-          .map((file) => Number(file.payload?.version || 0))
-      ) + 1
-    );
   }
 
   async function event(type, cn, en, payload = {}) {
@@ -363,246 +305,79 @@ export default function AiRfqWorkspace({
     if (error) throw error;
   }
 
-  async function persist(nextStatus, overrides = {}) {
-    const workingDocument = overrides.document || (document && { ...document, missingInformation: reviewWarnings });
-    const workingGeneration = overrides.generation || generation;
-    const workingBatchId = Object.prototype.hasOwnProperty.call(overrides, "activeBatchId")
-      ? overrides.activeBatchId
-      : activeBatchId;
-    const workingForm = overrides.form || form;
-    if (!workingDocument) throw new Error(t("Generate an RFQ draft first.", "请先生成 RFQ 询价单草稿。"));
-    const code = `RFQ-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${window.crypto.randomUUID().slice(0, 6).toUpperCase()}`;
-    let version = workingBatchId ? nextVersion(workingBatchId) : 1;
-    const basePayload = {
-      ...(projectBatches.find((row) => row.id === workingBatchId)?.payload || {}),
+  async function persist(
+    nextStatus,
+    workingDocument = { ...document, missingInformation: reviewWarnings },
+    workingGeneration = generation
+  ) {
+    const version = Number(batch.payload?.version || 0) + 1;
+    const payload = {
+      ...batch.payload,
       document: workingDocument,
       generation: workingGeneration,
+      document_pending: false,
       version,
       status: nextStatus,
       source: {
         project_id: project.id,
         intake_job_ids: currentIntakeJobs.map((row) => row.id),
-        source_file_ids: [...currentIntakeFiles, ...currentProjectFiles].map((row) => row.id),
+        source_file_ids: sourceFiles.map((row) => row.id),
         specification_ids: currentSpecifications.map((row) => row.id)
       }
     };
-    const batchValues = {
-      title: workingForm.title || workingDocument.titleEn,
-      status: nextStatus,
-      supplier_ids: workingForm.supplierIds,
-      supplier_count: workingForm.supplierIds.length,
-      invited_count: workingForm.supplierIds.length,
-      due_at: workingForm.dueAt ? new Date(workingForm.dueAt).toISOString() : null,
-      currency: workingForm.currency,
-      notes: workingForm.notes,
-      payload: basePayload
-    };
-
-    let batch;
-    if (workingBatchId) {
-      const { data, error } = await supabaseClient
-        .from("rfq_batches")
-        .update(batchValues)
-        .eq("id", workingBatchId)
-        .select()
-        .single();
-      if (error) throw error;
-      batch = data;
-    } else {
-      const { data, error } = await supabaseClient
-        .from("rfq_batches")
-        .insert({ project_id: project.id, rfq_code: code, ...batchValues })
-        .select()
-        .single();
-      if (error) throw error;
-      batch = data;
-    }
-
-    setActiveBatchId(batch.id);
-    setSavedBatches((current) => ({ ...current, [batch.id]: batch }));
-    setStatus(nextStatus);
-    version = workingBatchId ? nextVersion(batch.id) : 1;
-    const record = { ...basePayload, rfq_batch_id: batch.id, rfq_code: batch.rfq_code, version };
-    const hash = await sha256(record);
-    const { data: savedVersion, error: fileError } = await supabaseClient
-      .from("project_files")
-      .insert({
-        project_id: project.id,
-        stage_id: "S06",
-        file_group: "rfq_document",
-        file_name: `${batch.rfq_code}-v${version}.json`,
-        sha256: hash,
-        audit_hash: hash,
-        payload: record
+    delete payload.manual_excel;
+    const { data: updated, error } = await supabaseClient
+      .from("rfq_batches")
+      .update({
+        title: form.title || workingDocument.titleEn,
+        status: nextStatus,
+        payload,
+        supplier_ids: recipientIds,
+        supplier_count: recipientIds.length,
+        invited_count: 0,
+        due_at: form.dueAt ? new Date(form.dueAt).toISOString() : null,
+        currency: form.currency,
+        notes: form.notes
       })
+      .eq("id", batch.id)
+      .eq("updated_at", batch.updated_at)
+      .eq("status", batch.status)
       .select()
       .single();
+    if (error) throw error;
+    const record = { ...payload, rfq_batch_id: batch.id, rfq_code: batch.rfq_code };
+    const hash = await sha256(record);
+    const { error: fileError } = await supabaseClient.from("project_files").insert({
+      project_id: project.id,
+      stage_id: "S06",
+      file_group: "rfq_document",
+      file_name: `${batch.rfq_code}-v${version}.json`,
+      sha256: hash,
+      audit_hash: hash,
+      payload: record
+    });
     if (fileError) throw fileError;
-    setSavedFiles((current) => [...current, savedVersion]);
-
-    await event(
-      nextStatus === "approved" ? "rfq_document_approved" : "rfq_document_version_saved",
-      `${batch.rfq_code} 第 ${version} 版询价单已${nextStatus === "approved" ? "批准" : "保存"}。`,
-      `${batch.rfq_code} RFQ version ${version} ${nextStatus === "approved" ? "approved" : "saved"}.`,
-      { rfq_batch_id: batch.id, version, sha256: hash, supplier_ids: workingForm.supplierIds }
-    );
-    return batch;
-  }
-
-  async function save() {
-    setBusy("save");
-    setMessage("");
-    try {
-      const batch = await persist("draft");
-      setMessage(t(`${batch.rfq_code} saved as a traceable version.`, `${batch.rfq_code} 已保存为可追溯版本。`));
-      await onChanged?.();
-    } catch (error) {
-      setMessage(error.message || String(error));
-    } finally {
-      setBusy("");
-    }
-  }
-
-  async function approve() {
-    if (
-      highWarnings &&
-      !window.confirm(
-        t(
-          `This RFQ has ${highWarnings} high-priority warnings. Approve anyway?`,
-          `这份询价单仍有 ${highWarnings} 项高优先级警示，仍要批准吗？`
-        )
-      )
-    )
-      return;
-    setBusy("approve");
-    setMessage("");
-    try {
-      const batch = await persist("approved");
-      const { error } = await supabaseClient.from("approvals").insert({
+    if (nextStatus === "approved") {
+      const { error: approvalError } = await supabaseClient.from("approvals").insert({
         project_id: project.id,
         stage_id: "S06",
         approval_type: "rfq_document_approval",
         status: "approved",
         reviewer_name: "Cho",
-        notes: `${batch.rfq_code} approved for supplier Excel export.`,
+        notes: `${batch.rfq_code} approved for supplier release.`,
         reviewed_at: new Date().toISOString(),
-        payload: { rfq_batch_id: batch.id, warning_count: reviewWarnings.length }
+        payload: { rfq_batch_id: batch.id, version, warning_count: reviewWarnings.length, supplier_ids: recipientIds }
       });
-      if (error) throw error;
-      setMessage(t("RFQ approved and ready for Excel export.", "RFQ 已批准，可以下载供应商 Excel 询价文件。"));
-      await onChanged?.();
-    } catch (error) {
-      setMessage(error.message || String(error));
-    } finally {
-      setBusy("");
+      if (approvalError) throw approvalError;
     }
-  }
-
-  async function dispatch() {
-    if (!activeBatchId || status !== "approved") {
-      setMessage(t("Approve and save this RFQ before dispatch.", "请先保存并批准这份 RFQ，再发送给供应商。"));
-      return;
-    }
-    if (!dispatchService?.configured) {
-      setMessage(
-        t(
-          "Direct email sending is not configured. Download the RFQ Excel and send it from your mailbox instead.",
-          "直接邮件发送尚未配置，请下载 RFQ Excel 后使用自己的邮箱发送。"
-        )
-      );
-      return;
-    }
-    const withoutEmail = selectedSuppliers.filter((supplier) => !(supplier.contact_email || supplier.email));
-    if (!selectedSuppliers.length || withoutEmail.length) {
-      setMessage(
-        withoutEmail.length
-          ? t(
-              `Add email addresses for: ${withoutEmail.map((row) => row.name).join(", ")}.`,
-              `请先补充以下供应商的邮箱：${withoutEmail.map((row) => row.name).join("、")}。`
-            )
-          : t("Select at least one supplier.", "请至少选择一家供应商。")
-      );
-      return;
-    }
-
-    setBusy("send");
-    setMessage("");
-    try {
-      const batch = projectBatches.find((row) => row.id === activeBatchId) || { id: activeBatchId, rfq_code: "RFQ" };
-      const receipt = await post({
-        action: "dispatch_rfq",
-        projectId: project.id,
-        rfqCode: batch.rfq_code,
-        document,
-        suppliers: selectedSuppliers.map((supplier) => ({
-          id: supplier.id,
-          name: supplier.name,
-          email: supplier.contact_email || supplier.email
-        }))
-      });
-      const { error } = await supabaseClient
-        .from("rfq_batches")
-        .update({
-          status: "sent",
-          sent_at: receipt.sentAt,
-          supplier_ids: form.supplierIds,
-          supplier_count: form.supplierIds.length,
-          invited_count: receipt.recipients.length,
-          payload: { ...(batch.payload || {}), document, generation, status: "sent", dispatch: receipt }
-        })
-        .eq("id", activeBatchId);
-      if (error) throw error;
-      const hash = await sha256(receipt);
-      const { error: receiptError } = await supabaseClient.from("project_files").insert({
-        project_id: project.id,
-        stage_id: "S06",
-        file_group: "rfq_dispatch",
-        file_name: `${batch.rfq_code}-dispatch.json`,
-        sha256: hash,
-        audit_hash: hash,
-        payload: { rfq_batch_id: activeBatchId, ...receipt }
-      });
-      if (receiptError) throw receiptError;
-      await event(
-        "rfq_dispatched",
-        `${batch.rfq_code} 已发送给 ${receipt.recipients.length} 家供应商。`,
-        `${batch.rfq_code} sent to ${receipt.recipients.length} suppliers.`,
-        receipt
-      );
-      setStatus("sent");
-      setMessage(
-        t(
-          `RFQ sent to ${receipt.recipients.length} suppliers; the receipt is saved.`,
-          `RFQ 已发送给 ${receipt.recipients.length} 家供应商，发送回执已保存。`
-        )
-      );
-      await onChanged?.();
-    } catch (error) {
-      setMessage(error.message || String(error));
-    } finally {
-      setBusy("");
-    }
-  }
-
-  function loadBatch(batch) {
-    if (!batch.payload?.document) {
-      generate(batch);
-      return;
-    }
-    const due = batch.due_at ? new Date(batch.due_at) : null;
-    if (due) due.setMinutes(due.getMinutes() - due.getTimezoneOffset());
-    setDocument(batch.payload.document);
-    setGeneration(batch.payload.generation || null);
-    setActiveBatchId(batch.id);
-    setStatus(batch.status || batch.payload.status || "draft");
-    setForm({
-      title: batch.title || batch.payload.document.titleEn,
-      dueAt: due ? due.toISOString().slice(0, 16) : futureInput(),
-      currency: batch.currency || "USD",
-      notes: batch.notes || "",
-      supplierIds: batch.supplier_ids || []
-    });
-    setMessage("");
+    await event(
+      nextStatus === "approved" ? "rfq_document_approved" : "rfq_document_version_saved",
+      `${batch.rfq_code} 第 ${version} 版询价单已${nextStatus === "approved" ? "批准" : "保存"}。`,
+      `${batch.rfq_code} v${version} ${nextStatus === "approved" ? "approved" : "saved"}.`,
+      { rfq_batch_id: batch.id, version, sha256: hash, supplier_ids: recipientIds }
+    );
+    setStatus(nextStatus);
+    return updated;
   }
 
   function updateItem(index, field, value) {
@@ -646,434 +421,428 @@ export default function AiRfqWorkspace({
     );
   }
 
-  async function openExport(file, preview = false) {
-    const popup = preview ? window.open("", "_blank") : null;
-    if (popup) popup.opener = null;
-    setBusy("open-file");
-    setMessage("");
-    try {
-      const blob = await readArchivedRfqFile(supabaseClient, file);
-      if (popup) {
-        const url = URL.createObjectURL(new window.Blob([blob], { type: "application/pdf" }));
-        popup.location.href = url;
-        window.setTimeout(() => URL.revokeObjectURL(url), 300000);
-      } else downloadRfqBlob(blob, file.file_name);
-    } catch (error) {
-      popup?.close();
-      setMessage(error.message || String(error));
-    } finally {
-      setBusy("");
-    }
+  async function exportFile(target, group) {
+    const build = group === "rfq_excel" ? buildRfqWorkbook : buildRfqPdf;
+    const exported = await build({
+      project,
+      batch: target,
+      document: { ...document, missingInformation: reviewWarnings },
+      form,
+      references: await exportReferences()
+    });
+    const hash = await sha256Buffer(exported.buffer);
+    return archiveRfqExport({
+      client: supabaseClient,
+      projectId: project.id,
+      batch: target,
+      supplierIds: [...sentIds, ...recipientIds],
+      exported,
+      hash,
+      group
+    });
   }
 
-  async function printRfq() {
-    if (!document) return;
-    setBusy("pdf");
-    setMessage(t("Preparing PDF with embedded images...", "正在生成含产品图片的 PDF…"));
-    try {
-      let batch = projectBatches.find((row) => row.id === activeBatchId);
-      const unchanged =
-        batch &&
-        JSON.stringify(batch.payload?.document) === JSON.stringify(document) &&
-        batch.status === status &&
-        batch.currency === form.currency &&
-        (batch.notes || "") === form.notes &&
-        JSON.stringify(batch.supplier_ids || []) === JSON.stringify(form.supplierIds) &&
-        (batch.due_at ? new Date(batch.due_at).getTime() : 0) === (form.dueAt ? new Date(form.dueAt).getTime() : 0);
-      if (!unchanged) batch = await persist("draft");
-      const exported = await buildRfqPdf({
-        project,
-        batch,
-        document: { ...document, missingInformation: reviewWarnings },
-        form,
-        references: await exportReferences()
-      });
-      const hash = await sha256Buffer(exported.buffer);
-      const archived = await archiveRfqExport({
-        client: supabaseClient,
-        projectId: project.id,
-        batch,
-        supplierIds: form.supplierIds,
-        exported,
-        hash,
-        group: "rfq_pdf"
-      });
-      setSavedFiles((current) => [...current, archived.file]);
-      downloadRfqBlob(archived.blob, exported.fileName);
-      setMessage(
-        t(
-          "PDF downloaded and archived. Reopen it from Generated files.",
-          "PDF 已下载并归档，可在「已生成文件」中再次查看或下载。"
-        )
-      );
-      await onChanged?.();
-    } catch (error) {
-      setMessage(error.message || String(error));
-    } finally {
-      setBusy("");
-    }
+  async function recordDelivery({ target, receipt }) {
+    const prior = target.payload?.dispatch?.recipients || sentIds.map((supplierId) => ({ supplierId, status: "sent" }));
+    const recipients = [...prior.filter((row) => !row.status || row.status === "sent"), ...receipt.recipients];
+    const ids = [...new Set(recipients.map((r) => r.supplierId))];
+    const suppliersInBatch = [...new Set([...ids, ...replyIds])];
+    const { error } = await supabaseClient
+      .from("rfq_batches")
+      .update({
+        status: "sent",
+        sent_at: receipt.sentAt,
+        supplier_ids: suppliersInBatch,
+        supplier_count: suppliersInBatch.length,
+        invited_count: ids.length,
+        payload: { ...target.payload, status: "sent", dispatch: { ...receipt, recipients } }
+      })
+      .eq("id", target.id)
+      .eq("updated_at", target.updated_at)
+      .eq("status", target.status)
+      .select()
+      .single();
+    if (error) throw error;
+    setUnrecorded(null);
+    setStatus("sent");
+    const hash = await sha256(receipt);
+    const { error: fileError } = await supabaseClient.from("project_files").insert({
+      project_id: project.id,
+      stage_id: "S06",
+      file_group: "rfq_dispatch",
+      file_name: `${target.rfq_code}-dispatch.json`,
+      sha256: hash,
+      audit_hash: hash,
+      payload: { rfq_batch_id: target.id, ...receipt }
+    });
+    if (fileError) throw fileError;
+    await event(
+      "rfq_dispatched",
+      `${target.rfq_code} 已发送给 ${receipt.recipients.length} 家供应商。`,
+      `${target.rfq_code} sent to ${receipt.recipients.length} suppliers.`,
+      { rfq_batch_id: target.id, ...receipt }
+    );
   }
 
-  async function downloadRfqExcel() {
-    if (!document) return;
-    const batch = projectBatches.find((row) => row.id === activeBatchId);
-    if (!batch || !["approved", "sent"].includes(status)) {
-      setMessage(
-        t(
-          "Save and approve the RFQ before downloading its supplier Excel file.",
-          "请先保存并批准 RFQ，再下载供应商 Excel 询价文件。"
+  async function execute(action) {
+    if (busy || !document) return;
+    const release = ["send", "excel", "manual"].includes(action);
+    if (release) {
+      if (!recipientIds.length || duplicateEmail || locked) return;
+      const recipients = selectedSuppliers.map((s) => `${s.name} <${supplierEmail(s)}>`).join("\n");
+      const prompt =
+        action === "send"
+          ? t("Send the Excel inquiry separately to these contacts?", "确认将询价 Excel 分别发送给以下供应商？")
+          : action === "manual"
+            ? t(
+                "Already sent this Excel file to all listed recipients? This only records delivery.",
+                "已通过自己的邮箱逐一发给以下供应商？此次只登记发送记录。"
+              )
+            : t(
+                "Approve and download the inquiry? No email will be sent.",
+                "确认放行并下载询价单？此操作不会发送邮件。"
+              );
+      const warning = highWarnings
+        ? t(`High-priority warnings: ${highWarnings}`, `有 ${highWarnings} 项重要提示，请确认已核对。 `)
+        : "";
+      if (
+        !window.confirm(
+          [prompt, warning, `${batch.rfq_code} · ${form.currency} · ${displayDate(form.dueAt, lang)}`, recipients]
+            .filter(Boolean)
+            .join("\n\n")
         )
-      );
-      return;
+      )
+        return;
     }
-    if (!form.supplierIds.length) {
-      setMessage(t("Select at least one supplier before export.", "请先选择至少一家询价供应商。"));
-      return;
-    }
-
-    setBusy("excel");
+    setBusy(action);
     setMessage("");
+    let delivered = false;
     try {
-      const references = await exportReferences();
-      const exported = await buildRfqWorkbook({
-        project,
-        batch,
-        document: { ...document, missingInformation: reviewWarnings },
-        form,
-        references
-      });
-      const hash = await sha256Buffer(exported.buffer);
-      const archived = await archiveRfqExport({
-        client: supabaseClient,
-        projectId: project.id,
-        batch,
-        supplierIds: form.supplierIds,
-        exported,
-        hash,
-        group: "rfq_excel"
-      });
-      setSavedFiles((current) => [...current, archived.file]);
-      const exportedAt = archived.file.payload.exported_at;
-      const { error: batchError } = await supabaseClient
-        .from("rfq_batches")
-        .update({
-          payload: {
-            ...(batch.payload || {}),
-            document,
-            generation,
-            manual_excel: {
-              exported_at: exportedAt,
-              file_name: exported.fileName,
-              sha256: hash,
-              supplier_ids: form.supplierIds
+      if (action === "save") {
+        await persist("draft");
+        setMessage(t("Changes saved.", "修改已保存。"));
+      } else if (action === "pdf") {
+        const { file, blob } = await exportFile(batch, "rfq_pdf");
+        downloadRfqBlob(blob, file.file_name);
+      } else if (action === "retry") {
+        delivered = true;
+        await recordDelivery(unrecorded);
+      } else {
+        const target = status === "draft" && !frozen ? await persist("approved") : batch;
+        if (action === "copy") {
+          if (currentExcel)
+            downloadRfqBlob(await readArchivedRfqFile(supabaseClient, currentExcel), currentExcel.file_name);
+          else {
+            const { file, blob } = await exportFile(target, "rfq_excel");
+            downloadRfqBlob(blob, file.file_name);
+          }
+        } else {
+          let file = currentExcel;
+          let blob;
+          if (!file) ({ file, blob } = await exportFile(target, "rfq_excel"));
+          if (action === "excel" && currentExcel) {
+            downloadRfqBlob(await readArchivedRfqFile(supabaseClient, file), file.file_name);
+          } else if (action === "excel") {
+            const ids = [...new Set([...sentIds, ...replyIds, ...recipientIds])];
+            const { error } = await supabaseClient
+              .from("rfq_batches")
+              .update({
+                supplier_ids: ids,
+                supplier_count: ids.length,
+                invited_count: sentIds.length,
+                payload: {
+                  ...target.payload,
+                  manual_excel: {
+                    exported_at: file.payload.exported_at,
+                    file_name: file.file_name,
+                    sha256: file.sha256,
+                    supplier_ids: ids
+                  }
+                }
+              })
+              .eq("id", target.id)
+              .eq("updated_at", target.updated_at)
+              .eq("status", target.status)
+              .select()
+              .single();
+            if (error) throw error;
+            downloadRfqBlob(blob, file.file_name);
+            await event(
+              "rfq_excel_exported",
+              `${batch.rfq_code} 已下载，尚未登记发送。`,
+              `${batch.rfq_code} downloaded.`,
+              { rfq_batch_id: batch.id, sha256: file.sha256 }
+            );
+          } else {
+            const recipients = selectedSuppliers.map((s) => ({
+              supplierId: s.id,
+              email: supplierEmail(s),
+              status: "sent"
+            }));
+            const receipt =
+              action === "manual"
+                ? { method: "manual", sentAt: new Date().toISOString(), recipients }
+                : await post({
+                    action: "dispatch_rfq",
+                    projectId: project.id,
+                    rfqBatchId: target.id,
+                    workbookId: file.id,
+                    suppliers: selectedSuppliers.map((s) => ({ id: s.id, email: supplierEmail(s) }))
+                  });
+            if (!receipt.recipients?.length)
+              throw new Error(t("No delivery receipt. Check the outbox.", "没有发送回执，请核对发件记录。"));
+            delivered = true;
+            const record = { target, receipt: { ...receipt, workbookId: file.id } };
+            setUnrecorded(record);
+            await recordDelivery(record);
+            if (receipt.recipients.length !== recipientIds.length) {
+              delivered = false;
+              setMessage(
+                t(
+                  "Some emails failed. Check the remaining recipients.",
+                  "部分邮件发送失败。已发出的收件人已锁定，请核对其余收件人后再发。"
+                )
+              );
             }
           }
-        })
-        .eq("id", batch.id);
-      if (batchError) throw batchError;
-
-      await event(
-        "rfq_excel_exported",
-        `${batch.rfq_code} Excel 询价文件已生成并下载。`,
-        `${batch.rfq_code} supplier Excel RFQ generated and downloaded.`,
-        { rfq_batch_id: batch.id, file_name: exported.fileName, sha256: hash, supplier_ids: form.supplierIds }
-      );
-
-      downloadRfqBlob(archived.blob, exported.fileName);
-      setMessage(
-        t(
-          "Excel RFQ downloaded and archived. Send the same file from your own mailbox, then import each supplier return below.",
-          "Excel RFQ 已下载并归档。请用自己的邮箱发送；收到回复后，在下方对应供应商位置导入回传文件。"
-        )
-      );
-      await onChanged?.();
+        }
+      }
+      await onChanged();
+      if (delivered) onSent();
     } catch (error) {
-      setMessage(error.message || String(error));
+      setMessage(
+        (delivered
+          ? t("Email sent. Check the delivery record before retrying. ", "邮件已发出，请核对登记记录，避免重复发送。 ")
+          : "") + (error.message || String(error))
+      );
+      await onChanged();
     } finally {
       setBusy("");
     }
   }
-
-  const statusCn = { draft: "草稿", approved: "已批准", sent: "已发送" };
-
   return (
-    <div className={`ai-rfq-workspace ${hierarchical ? "is-hierarchical" : ""}`.trim()}>
-      {hierarchical && (
-        <div className="sourcing-next-source-strip">
-          <div>
-            <span>{t("APPROVED SOURCE", "已批准资料")}</span>
-            <strong>{project.orderId || project.projectName || project.id}</strong>
-          </div>
-          <div>
-            <span>{t("LINE ITEMS", "订单明细")}</span>
-            <strong>{project.items?.length || 0}</strong>
-          </div>
-          <div>
-            <span>{t("SOURCE FILES", "来源文件")}</span>
-            <strong>{Math.max(sourceFiles.length, document?.attachments?.length || 0)}</strong>
-          </div>
-          <div>
-            <span>{t("RFQ STATUS", "询价状态")}</span>
-            <strong>{zh ? statusCn[status] || status : status}</strong>
-          </div>
-        </div>
-      )}
-      <div className="ai-rfq-controls">
-        <label>
-          <span>{t("Quotation due", "报价截止")}</span>
-          <input type="datetime-local" value={form.dueAt} onChange={(e) => updateQuotation("dueAt", e.target.value)} />
-        </label>
-        <label>
-          <span>{t("Currency", "币种")}</span>
-          <select value={form.currency} onChange={(e) => updateQuotation("currency", e.target.value)}>
-            <option>USD</option>
-            <option>CNY</option>
-            <option>GBP</option>
-            <option>EUR</option>
-            <option>HKD</option>
-          </select>
-        </label>
-        <div className="wide ai-rfq-suppliers-field">
-          <span>{t("Suppliers to compare", "本轮参与比价的供应商")}</span>
-          <div className="admin-ops-checks">
-            {suppliers.map((supplier) => (
-              <label key={supplier.id}>
-                <input
-                  type="checkbox"
-                  checked={form.supplierIds.includes(supplier.id)}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      supplierIds: e.target.checked
-                        ? [...form.supplierIds, supplier.id]
-                        : form.supplierIds.filter((id) => id !== supplier.id)
-                    })
-                  }
-                />
-                <span>{supplier.name}</span>
-                <small>{supplier.contact_email || supplier.email || t("Email missing", "缺少邮箱")}</small>
-              </label>
-            ))}
-          </div>
-        </div>
-        <label className="wide">
-          <span>{t("Internal sourcing notes", "内部询价备注")}</span>
-          <input value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} />
-        </label>
-        <div className="ai-rfq-primary-actions wide">
-          <button className="btn-premium" type="button" disabled={Boolean(busy)} onClick={() => generate()}>
-            {busy === "generate"
-              ? t("We are preparing the RFQ...", "正在生成询价单...")
-              : t("Generate standard RFQ", "生成标准询价单")}
-          </button>
-          <span>
-            {t(
-              `${project.items?.length || 0} item rows and ${Math.max(sourceFiles.length, document?.attachments?.length || 0)} source references will be used.`,
-              `将引用 ${project.items?.length || 0} 项订单明细及 ${Math.max(sourceFiles.length, document?.attachments?.length || 0)} 个资料参考。`
+    <div className="ai-rfq-workspace is-hierarchical buy-rfq">
+      <div id="buy-invite" className="buy-invite" tabIndex={-1}>
+        {sentIds.length > 0 && (
+          <div className="buy-inline">
+            <span>
+              {t("Sent to", "已发送给")}{" "}
+              {sentIds.map((id) => suppliers.find((s) => s.id === id)?.name || id).join("、")}
+            </span>
+            {document && (
+              <button className="buy-secondary" type="button" disabled={Boolean(busy)} onClick={() => execute("copy")}>
+                {t("Download Excel", "下载 Excel")}
+              </button>
             )}
-          </span>
-        </div>
-      </div>
-
-      {message && (
-        <div
-          className={`admin-ops-notice ${/generated|saved|approved|downloaded|archived|已生成|已保存|已批准|已下载|已归档/.test(message) ? "success" : "error"}`}
-        >
-          {message}
-        </div>
-      )}
-
-      {!hierarchical && (
-        <div className="manual-rfq-guide" aria-label={t("Manual RFQ workflow", "手动 RFQ 工作流程")}>
-          <article>
-            <b>01</b>
-            <span>
-              <strong>{t("Approve the RFQ", "批准询价内容")}</strong>
-              <small>{t("Confirm items, quantities and commercial terms.", "确认品项、数量与商务要求。")}</small>
-            </span>
-          </article>
-          <article>
-            <b>02</b>
-            <span>
-              <strong>{t("Download Excel", "下载 Excel")}</strong>
-              <small>{t("Send the same editable .xlsx from your mailbox.", "用自己的邮箱发送可填写的 .xlsx。")}</small>
-            </span>
-          </article>
-          <article>
-            <b>03</b>
-            <span>
-              <strong>{t("Import supplier returns", "录入供应商回传")}</strong>
-              <small>
-                {t("Match each returned file to its supplier below.", "在下方把每份回传文件归入对应供应商。")}
-              </small>
-            </span>
-          </article>
-        </div>
-      )}
-
-      {hierarchical && dispatchService && !dispatchService.configured && (
-        <div className="sourcing-next-channel-note">
-          <strong>{t("Send from your mailbox", "使用你的邮箱发送")}</strong>
-          <span>
-            {t(
-              "Download the approved RFQ Excel, send it to the selected suppliers, then upload their returned quotations here.",
-              "下载已批准的询价 Excel，发送给选定供应商，再将回传报价上传至此。"
-            )}
-          </span>
-        </div>
-      )}
-
-      <section
-        id={`rfq-files-${project.id}`}
-        className="ai-rfq-exports ai-rfq-history"
-        aria-label={t("Generated files", "已生成文件")}
-      >
-        <div className="ai-rfq-document-toolbar">
-          <div>
-            <strong>{t("Generated files", "已生成文件")}</strong>
-            <span>
-              {t(
-                "Saved to this project. Available after closing or refreshing.",
-                "文件保存在此项目中，关闭或刷新后仍可查看和下载。"
-              )}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() =>
-              window.document
-                .getElementById(`rfq-history-${project.id}`)
-                ?.scrollIntoView({ behavior: "smooth", block: "start" })
-            }
-          >
-            {t("RFQ version history", "查看询价版本记录")}
-          </button>
-        </div>
-        {exportedFiles.length ? (
-          <div className="admin-table-wrap">
-            <table className="admin-mini-table">
-              <thead>
-                <tr>
-                  <th>{t("File", "文件")}</th>
-                  <th>{t("Created", "生成时间")}</th>
-                  <th>{t("Actions", "操作")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {exportedFiles.map((file) => (
-                  <tr key={file.id}>
-                    <td>
-                      <strong>{file.file_group === "rfq_pdf" ? "PDF" : "Excel"}</strong>
-                      <br />
-                      {file.file_name}
-                    </td>
-                    <td>{displayDate(file.created_at || file.payload?.exported_at, lang)}</td>
-                    <td>
-                      {file.file_group === "rfq_pdf" && (
-                        <button type="button" disabled={Boolean(busy)} onClick={() => openExport(file, true)}>
-                          {t("View PDF", "查看 PDF")}
-                        </button>
-                      )}
-                      <button type="button" disabled={Boolean(busy)} onClick={() => openExport(file)}>
-                        {t("Download again", "再次下载")}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="admin-empty-state">
-            {t("Your generated Excel and PDF files will appear here.", "生成的 Excel 和 PDF 将显示在这里。")}
           </div>
         )}
-      </section>
-
-      {document && (
-        <div className="ai-rfq-document" id={`rfq-preview-${project.id}`}>
-          <div className="ai-rfq-document-toolbar">
-            <div>
-              <strong>{t("RFQ Excel content preview", "RFQ Excel 内容预览")}</strong>
-              <span>
-                {generation?.method === "ai"
-                  ? t("Crafton generated from verified Supabase data", "根据 Supabase 已核实资料生成")
-                  : t("Verified-data fallback", "已核实资料规则生成")}
-              </span>
+        {!locked && (
+          <>
+            <div className="buy-inline">
+              <strong>{t(`${recipientIds.length} selected`, `已选 ${recipientIds.length} 家`)}</strong>
+              <input
+                className="buy-search"
+                type="search"
+                placeholder={t("Search name, capability or email", "搜索名称、工艺或邮箱")}
+                aria-label={t("Search suppliers", "搜索供应商")}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
             </div>
-            <div>
-              <b data-status={status}>{zh ? statusCn[status] || status : status}</b>
-              {hierarchical ? (
-                <>
-                  {status === "draft" && (
-                    <button className="btn-premium" type="button" disabled={Boolean(busy)} onClick={approve}>
-                      {busy === "approve" ? t("Approving...", "批准中...") : t("Approve RFQ", "批准询价")}
-                    </button>
-                  )}
-                  {status === "approved" && dispatchService?.configured && (
-                    <button className="btn-premium" type="button" disabled={Boolean(busy)} onClick={dispatch}>
-                      {busy === "send" ? t("Sending...", "发送中...") : t("Send to suppliers", "发送给供应商")}
-                    </button>
-                  )}
-                  {["approved", "sent"].includes(status) && !dispatchService?.configured && (
-                    <button className="btn-premium" type="button" disabled={Boolean(busy)} onClick={downloadRfqExcel}>
-                      {busy === "excel"
-                        ? t("Creating Excel...", "正在生成 Excel...")
-                        : t("Download RFQ Excel", "下载询价 Excel")}
-                    </button>
-                  )}
-                  {status === "sent" && (
-                    <span className="sourcing-next-sent-label">
-                      {t("Sent to selected suppliers", "已发送给所选供应商")}
-                    </span>
-                  )}
-                  <button type="button" disabled={Boolean(busy)} onClick={printRfq}>
-                    {busy === "pdf" ? t("Creating PDF...", "正在生成 PDF...") : t("Download PDF", "下载 PDF")}
-                  </button>
-                  <details className="sourcing-next-more-menu">
-                    <summary>{t("More", "更多")}</summary>
-                    <div>
-                      <button type="button" disabled={Boolean(busy)} onClick={save}>
-                        {busy === "save" ? t("Saving...", "保存中...") : t("Save version", "保存版本")}
-                      </button>
-                      {["approved", "sent"].includes(status) && (
-                        <button type="button" disabled={Boolean(busy)} onClick={downloadRfqExcel}>
-                          {t("Download RFQ Excel", "下载询价 Excel")}
-                        </button>
+            <div className="buy-list">
+              {filtered.map((supplier) => (
+                <label key={supplier.id}>
+                  <input
+                    type="checkbox"
+                    checked={recipientIds.includes(supplier.id)}
+                    disabled={Boolean(busy || unrecorded)}
+                    onChange={(e) => {
+                      setMessage("");
+                      setForm({
+                        ...form,
+                        supplierIds: e.target.checked
+                          ? [...recipientIds, supplier.id]
+                          : recipientIds.filter((id) => id !== supplier.id)
+                      });
+                    }}
+                  />
+                  <span>
+                    <strong>{supplier.name}</strong>
+                    <small>
+                      {[supplier.contact_person || supplier.contact_name, ...(supplier.capabilities || []).slice(0, 3)]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </small>
+                  </span>
+                  <span>{supplierEmail(supplier)}</span>
+                </label>
+              ))}
+              {!filtered.length && (
+                <p>
+                  {search
+                    ? t("No matching suppliers.", "没有匹配的供应商。")
+                    : t(
+                        "No other eligible contacts. Check supplier details.",
+                        "暂无其他可选联系人，可在“管理供应商”中补充资料。"
                       )}
-                    </div>
-                  </details>
-                </>
-              ) : (
-                <>
-                  <button type="button" disabled={Boolean(busy)} onClick={printRfq}>
-                    {busy === "pdf" ? t("Creating PDF...", "正在生成 PDF...") : t("Download PDF", "下载 PDF")}
-                  </button>
-                  <button type="button" disabled={Boolean(busy)} onClick={save}>
-                    {busy === "save" ? t("Saving...", "保存中...") : t("Save version", "保存版本")}
-                  </button>
-                  <button type="button" disabled={Boolean(busy)} onClick={approve}>
-                    {busy === "approve" ? t("Approving...", "批准中...") : t("Approve RFQ", "批准 RFQ")}
-                  </button>
-                  <button
-                    className="btn-premium"
-                    type="button"
-                    disabled={Boolean(busy) || !["approved", "sent"].includes(status)}
-                    onClick={downloadRfqExcel}
-                  >
-                    {busy === "excel"
-                      ? t("Creating Excel...", "正在生成 Excel...")
-                      : t("Download RFQ Excel", "下载 RFQ Excel")}
-                  </button>
-                </>
+                </p>
               )}
             </div>
+            {suppliers.some((s) => !sent.has(s.id) && !canInvite(s)) && (
+              <small>
+                {t("Inactive, unverified or invalid contacts are hidden.", "已隐藏停用、未核实或邮箱无效的联系人。")}
+              </small>
+            )}
+          </>
+        )}
+      </div>
+      {!document && (
+        <div className="buy-inline" role="status">
+          {busy === "generate"
+            ? t("Preparing the approved items…", "正在载入上一流程已审核的明细…")
+            : message || t("Inquiry unavailable.", "暂时无法读取询价单。")}
+          {!busy && !frozen && (
+            <button className="buy-secondary" type="button" onClick={generate}>
+              {t("Retry", "重新载入")}
+            </button>
+          )}
+        </div>
+      )}
+      {document && !locked && (
+        <div id="buy-send" tabIndex={-1} className="buy-send">
+          <div className="buy-terms">
+            <label>
+              {t("Quotation deadline", "报价截止时间")}
+              <input
+                type="datetime-local"
+                value={form.dueAt}
+                disabled={frozen || Boolean(busy)}
+                onChange={(e) => updateQuotation("dueAt", e.target.value)}
+              />
+            </label>
+            <label>
+              {t("Currency", "报价币种")}
+              <select
+                value={form.currency}
+                disabled={frozen || Boolean(busy)}
+                onChange={(e) => updateQuotation("currency", e.target.value)}
+              >
+                {["USD", "CNY", "GBP", "EUR", "HKD"].map((code) => (
+                  <option key={code}>{code}</option>
+                ))}
+              </select>
+            </label>
           </div>
-
-          <details className="ai-rfq-document-details" open={!hierarchical ? true : undefined}>
+          <div className="buy-inline">
+            <span>
+              {direct
+                ? t(
+                    "Each supplier receives a separate email with the Excel workbook.",
+                    "系统会分别发信，每家收到同一份可填写的 Excel。"
+                  )
+                : manualReady
+                  ? t(
+                      "Downloaded. Email separately, then record delivery.",
+                      "已备好 Excel。请分别发给所选供应商，发完后在此登记。"
+                    )
+                  : t(
+                      "Send the Excel from your mailbox, then record delivery.",
+                      "请下载 Excel，用自己的邮箱分别发送，再登记已发。"
+                    )}
+            </span>
+            {dispatchService?.configured && dispatchService.workbook && (
+              <button
+                className="buy-link"
+                type="button"
+                disabled={Boolean(busy || unrecorded)}
+                onClick={() => setManual(!manual)}
+              >
+                {direct ? t("Use my mailbox", "改用自己的邮箱") : t("Use system email", "改用系统发信")}
+              </button>
+            )}
+          </div>
+          {recipientIds.length > 0 && (
+            <span className="buy-recipients">
+              {t("Recipients", "收件人")} · {selectedSuppliers.map((s) => s.name).join("、")}
+            </span>
+          )}
+          {tooMany && (
+            <span role="alert">
+              {t("Send to at most 20 recipients at a time.", "系统每次最多发送给 20 家，请分批发送。")}
+            </span>
+          )}
+          {expired && !frozen && (
+            <span role="alert">{t("Choose a future deadline.", "报价截止时间已过，请调整后发送。")}</span>
+          )}
+          {duplicateEmail && (
+            <span role="alert">
+              {t("Two contacts share an email address.", "有供应商使用同一邮箱，请核实后再发。")}
+            </span>
+          )}
+          {highWarnings > 0 && (
+            <span className="buy-note">
+              {t(
+                `Check ${highWarnings} warnings in inquiry details.`,
+                `询价明细中有 ${highWarnings} 项重要提示，请在发送前查看。`
+              )}
+            </span>
+          )}
+          {message && (
+            <span role="status" className="buy-note">
+              {message}
+            </span>
+          )}
+          <div className="buy-tools">
+            {unrecorded ? (
+              <button type="button" className="buy-primary" disabled={Boolean(busy)} onClick={() => execute("retry")}>
+                {t("Retry recording only", "仅重试登记")}
+              </button>
+            ) : (
+              <>
+                {manualReady && (
+                  <button
+                    type="button"
+                    className="buy-secondary"
+                    disabled={Boolean(busy)}
+                    onClick={() => execute("excel")}
+                  >
+                    {t("Download again", "重新下载 Excel")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="buy-primary"
+                  disabled={Boolean(
+                    busy ||
+                    !dispatchService ||
+                    duplicateEmail ||
+                    tooMany ||
+                    (expired && !frozen) ||
+                    !recipientIds.length ||
+                    !form.dueAt ||
+                    !document.items?.length
+                  )}
+                  onClick={() => execute(direct ? "send" : manualReady ? "manual" : "excel")}
+                >
+                  {busy
+                    ? t("Working…", "处理中…")
+                    : direct
+                      ? t("Send inquiry", "确认并发送询价")
+                      : manualReady
+                        ? t("Record manual delivery", "登记已自行发送")
+                        : t("Approve and download Excel", "确认并下载 Excel")}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+      {document && (
+        <div className="ai-rfq-document" id={`rfq-preview-${project.id}`}>
+          <details className="ai-rfq-document-details">
             <summary>
               <span>
-                <strong>{t("Review RFQ contents", "复核询价内容")}</strong>
+                <strong>{t("Review RFQ contents", "查看询价明细与附件")}</strong>
                 <small>
                   {t(
                     `${document.items.length} items · ${reviewWarnings.length} warning(s)`,
@@ -1083,273 +852,223 @@ export default function AiRfqWorkspace({
               </span>
               <b aria-hidden="true">›</b>
             </summary>
-            <div className="ai-rfq-title-block">
-              <span>THE CRAFTON · REQUEST FOR QUOTATION</span>
-              <input value={document.titleCn} onChange={(e) => updateDocument("titleCn", e.target.value)} />
-              <input value={document.titleEn} onChange={(e) => updateDocument("titleEn", e.target.value)} />
-              <div>
-                <b>{t("Project", "项目")}</b> {project.orderId || project.id}
-                <b>{t("Client", "客户")}</b> {document.project?.clientName || project.clientName || "-"}
-                <b>{t("Due", "截止")}</b> {displayDate(form.dueAt, lang)}
-                <b>{t("Currency", "币种")}</b> {form.currency}
-              </div>
-            </div>
-            <div className="ai-rfq-introduction">
-              <textarea
-                value={document.introductionCn}
-                onChange={(e) => updateDocument("introductionCn", e.target.value)}
-              />
-              <textarea
-                value={document.introductionEn}
-                onChange={(e) => updateDocument("introductionEn", e.target.value)}
-              />
-            </div>
-
-            <div className="admin-table-wrap ai-rfq-items-table">
-              <table className="admin-mini-table">
-                <thead>
-                  <tr>
-                    <th>{t("Line / model", "行号 / 型号")}</th>
-                    <th>{t("Item", "品项")}</th>
-                    <th>{t("Qty", "数量")}</th>
-                    <th>{t("Dimensions / tolerance", "尺寸 / 公差")}</th>
-                    <th>{t("Material", "材质")}</th>
-                    <th>{t("Finish / hardware", "饰面 / 五金")}</th>
-                    <th>{t("Compliance / notes", "合规 / 报价备注")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {document.items.map((item, index) => (
-                    <tr key={`${item.itemNo}-${index}`}>
-                      <td>{item.itemNo}</td>
-                      <td>
-                        <input value={item.nameCn} onChange={(e) => updateItem(index, "nameCn", e.target.value)} />
-                        <input value={item.nameEn} onChange={(e) => updateItem(index, "nameEn", e.target.value)} />
-                        {item.fabricCode && (
-                          <small>
-                            {t("Fabric", "面料编号")} {item.fabricCode}
-                          </small>
-                        )}
-                        {item.usage && !isUnconfirmed(item.usage) && (
-                          <small>
-                            {t("Location", "使用位置")} {item.usage}
-                          </small>
-                        )}
-                      </td>
-                      <td>
-                        <input
-                          type="number"
-                          min="1"
-                          value={item.quantity}
-                          onChange={(e) => updateItem(index, "quantity", Number(e.target.value))}
-                        />
-                        <small>{item.unit}</small>
-                      </td>
-                      <td>
-                        <input
-                          value={item.dimensions}
-                          onChange={(e) => updateItem(index, "dimensions", e.target.value)}
-                        />
-                        <input
-                          value={item.tolerance}
-                          onChange={(e) => updateItem(index, "tolerance", e.target.value)}
-                        />
-                      </td>
-                      <td>
-                        <input
-                          value={item.materialCn}
-                          onChange={(e) => updateItem(index, "materialCn", e.target.value)}
-                        />
-                        <input
-                          value={item.materialEn}
-                          onChange={(e) => updateItem(index, "materialEn", e.target.value)}
-                        />
-                      </td>
-                      <td>
-                        <input
-                          value={item.finishColor}
-                          onChange={(e) => updateItem(index, "finishColor", e.target.value)}
-                        />
-                        <input value={item.hardware} onChange={(e) => updateItem(index, "hardware", e.target.value)} />
-                      </td>
-                      <td>
-                        <input
-                          value={item.compliance}
-                          onChange={(e) => updateItem(index, "compliance", e.target.value)}
-                        />
-                        <textarea
-                          value={item.supplierNotes}
-                          onChange={(e) => updateItem(index, "supplierNotes", e.target.value)}
-                        />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="ai-rfq-lower-grid">
-              <section>
-                <h4>{t("Commercial requirements", "商务要求")}</h4>
-                {document.commercialRequirements.map(
-                  (row, index) =>
-                    !commercialField(row) && (
-                      <label key={`${row.labelEn}-${index}`}>
-                        <span>
-                          {row.labelCn}
-                          <small>{row.labelEn}</small>
-                        </span>
-                        <input value={row.value} onChange={(e) => updateCommercial(index, e.target.value)} />
-                      </label>
-                    )
-                )}
-              </section>
-              <section>
-                <h4>{t("Supplier must return", "供应商必须回复")}</h4>
-                <div className="ai-rfq-response-fields">
-                  {document.supplierResponseFields.map((row) => (
-                    <span key={row.key}>
-                      {row.labelCn}
-                      <small>{row.labelEn}</small>
-                    </span>
-                  ))}
+            <fieldset className="buy-details" disabled={frozen || Boolean(busy)}>
+              <label>
+                {t("Internal note", "内部备注")}
+                <input
+                  value={form.notes}
+                  onChange={(e) => {
+                    setForm({ ...form, notes: e.target.value });
+                    setStatus("draft");
+                  }}
+                />
+              </label>
+              <div className="ai-rfq-title-block">
+                <span>THE CRAFTON · REQUEST FOR QUOTATION</span>
+                <input value={document.titleCn} onChange={(e) => updateDocument("titleCn", e.target.value)} />
+                <input value={document.titleEn} onChange={(e) => updateDocument("titleEn", e.target.value)} />
+                <div>
+                  <b>{t("Project", "项目")}</b> {project.orderId || project.id}
+                  <b>{t("Client", "客户")}</b> {document.project?.clientName || project.clientName || "-"}
+                  <b>{t("Due", "截止")}</b> {displayDate(form.dueAt, lang)}
+                  <b>{t("Currency", "币种")}</b> {form.currency}
                 </div>
-              </section>
-              <section>
-                <h4>{t("Reference attachments", "参考附件")}</h4>
-                {document.attachments.length ? (
-                  <ul>
-                    {document.attachments.map((file, index) => (
-                      <li key={`${file.name}-${index}`}>
-                        {attachmentUrls[file.id || file.name] &&
-                          !attachmentErrors[file.id || file.name] &&
-                          isImageReference(file) && (
-                            <img
-                              src={attachmentUrls[file.id || file.name]}
-                              alt={file.name}
-                              onError={() =>
-                                setAttachmentErrors((current) => ({ ...current, [file.id || file.name]: true }))
-                              }
-                            />
+              </div>
+              <div className="ai-rfq-introduction">
+                <textarea
+                  value={document.introductionCn}
+                  onChange={(e) => updateDocument("introductionCn", e.target.value)}
+                />
+                <textarea
+                  value={document.introductionEn}
+                  onChange={(e) => updateDocument("introductionEn", e.target.value)}
+                />
+              </div>
+
+              <div className="admin-table-wrap ai-rfq-items-table">
+                <table className="admin-mini-table">
+                  <thead>
+                    <tr>
+                      <th>{t("Line / model", "行号 / 型号")}</th>
+                      <th>{t("Item", "品项")}</th>
+                      <th>{t("Qty", "数量")}</th>
+                      <th>{t("Dimensions / tolerance", "尺寸 / 公差")}</th>
+                      <th>{t("Material", "材质")}</th>
+                      <th>{t("Finish / hardware", "饰面 / 五金")}</th>
+                      <th>{t("Compliance / notes", "合规 / 报价备注")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {document.items.map((item, index) => (
+                      <tr key={`${item.itemNo}-${index}`}>
+                        <td>{item.itemNo}</td>
+                        <td>
+                          <input value={item.nameCn} onChange={(e) => updateItem(index, "nameCn", e.target.value)} />
+                          <input value={item.nameEn} onChange={(e) => updateItem(index, "nameEn", e.target.value)} />
+                          {item.fabricCode && (
+                            <small>
+                              {t("Fabric", "面料编号")} {item.fabricCode}
+                            </small>
                           )}
-                        {attachmentErrors[file.id || file.name] && (
-                          <span role="status">
-                            {t("Reference unavailable. ", "参考附件暂时无法读取。")}
-                            <button type="button" onClick={() => setAttachmentRetry((value) => value + 1)}>
-                              {t("Retry", "重试")}
-                            </button>
+                          {item.usage && !isUnconfirmed(item.usage) && (
+                            <small>
+                              {t("Location", "使用位置")} {item.usage}
+                            </small>
+                          )}
+                        </td>
+                        <td>
+                          <input
+                            type="number"
+                            min="1"
+                            value={item.quantity}
+                            onChange={(e) => updateItem(index, "quantity", Number(e.target.value))}
+                          />
+                          <small>{item.unit}</small>
+                        </td>
+                        <td>
+                          <input
+                            value={item.dimensions}
+                            onChange={(e) => updateItem(index, "dimensions", e.target.value)}
+                          />
+                          <input
+                            value={item.tolerance}
+                            onChange={(e) => updateItem(index, "tolerance", e.target.value)}
+                          />
+                        </td>
+                        <td>
+                          <input
+                            value={item.materialCn}
+                            onChange={(e) => updateItem(index, "materialCn", e.target.value)}
+                          />
+                          <input
+                            value={item.materialEn}
+                            onChange={(e) => updateItem(index, "materialEn", e.target.value)}
+                          />
+                        </td>
+                        <td>
+                          <input
+                            value={item.finishColor}
+                            onChange={(e) => updateItem(index, "finishColor", e.target.value)}
+                          />
+                          <input
+                            value={item.hardware}
+                            onChange={(e) => updateItem(index, "hardware", e.target.value)}
+                          />
+                        </td>
+                        <td>
+                          <input
+                            value={item.compliance}
+                            onChange={(e) => updateItem(index, "compliance", e.target.value)}
+                          />
+                          <textarea
+                            value={item.supplierNotes}
+                            onChange={(e) => updateItem(index, "supplierNotes", e.target.value)}
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="ai-rfq-lower-grid">
+                <section>
+                  <h4>{t("Commercial requirements", "商务要求")}</h4>
+                  {document.commercialRequirements.map(
+                    (row, index) =>
+                      !commercialField(row) && (
+                        <label key={`${row.labelEn}-${index}`}>
+                          <span>
+                            {row.labelCn}
+                            <small>{row.labelEn}</small>
                           </span>
-                        )}
-                        <strong>{file.name}</strong>
-                        <span>
-                          {file.type} · {file.note}
-                        </span>
-                      </li>
+                          <input value={row.value} onChange={(e) => updateCommercial(index, e.target.value)} />
+                        </label>
+                      )
+                  )}
+                </section>
+                <section>
+                  <h4>{t("Supplier must return", "供应商必须回复")}</h4>
+                  <div className="ai-rfq-response-fields">
+                    {document.supplierResponseFields.map((row) => (
+                      <span key={row.key}>
+                        {row.labelCn}
+                        <small>{row.labelEn}</small>
+                      </span>
                     ))}
-                  </ul>
-                ) : (
-                  <p>{t("No attachment found.", "未找到附件。")}</p>
-                )}
-              </section>
-              <section className="ai-rfq-warnings">
-                <h4>{t("Review warnings", "审核警示")}</h4>
-                {reviewWarnings.length ? (
-                  <ul>
-                    {reviewWarnings.map((warning, index) => (
-                      <li data-severity={warning.severity} key={`${warning.field}-${index}`}>
-                        <b>{warning.severity}</b>
-                        <span>{zh ? warning.messageCn : warning.messageEn}</span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p>{t("No missing information detected.", "未发现缺失资料。")}</p>
-                )}
-              </section>
+                  </div>
+                </section>
+                <section>
+                  <h4>{t("Reference attachments", "参考附件")}</h4>
+                  {document.attachments.length ? (
+                    <ul>
+                      {document.attachments.map((file, index) => (
+                        <li key={`${file.name}-${index}`}>
+                          {attachmentUrls[file.id || file.name] &&
+                            !attachmentErrors[file.id || file.name] &&
+                            isImageReference(file) && (
+                              <img
+                                src={attachmentUrls[file.id || file.name]}
+                                alt={file.name}
+                                onError={() =>
+                                  setAttachmentErrors((current) => ({ ...current, [file.id || file.name]: true }))
+                                }
+                              />
+                            )}
+                          {attachmentErrors[file.id || file.name] && (
+                            <span role="status">
+                              {t("Reference unavailable. ", "参考附件暂时无法读取。")}
+                              <button type="button" onClick={() => setAttachmentRetry((value) => value + 1)}>
+                                {t("Retry", "重试")}
+                              </button>
+                            </span>
+                          )}
+                          <strong>{file.name}</strong>
+                          <span>
+                            {file.type} · {file.note}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p>{t("No attachment found.", "未找到附件。")}</p>
+                  )}
+                </section>
+                <section className="ai-rfq-warnings">
+                  <h4>{t("Review warnings", "审核警示")}</h4>
+                  {reviewWarnings.length ? (
+                    <ul>
+                      {reviewWarnings.map((warning, index) => (
+                        <li data-severity={warning.severity} key={`${warning.field}-${index}`}>
+                          <b>{warning.severity}</b>
+                          <span>{zh ? warning.messageCn : warning.messageEn}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p>{t("No missing information detected.", "未发现缺失资料。")}</p>
+                  )}
+                </section>
+              </div>
+            </fieldset>
+            <div className="buy-tools">
+              {!frozen && (
+                <button
+                  type="button"
+                  className="buy-secondary"
+                  disabled={Boolean(busy)}
+                  onClick={() => execute("save")}
+                >
+                  {t("Save changes", "保存修改")}
+                </button>
+              )}
+              <button type="button" className="buy-secondary" disabled={Boolean(busy)} onClick={() => execute("pdf")}>
+                {t("Download PDF", "下载 PDF")}
+              </button>
             </div>
           </details>
         </div>
       )}
-
-      <details
-        id={`rfq-history-${project.id}`}
-        className={`ai-rfq-history ${hierarchical ? "is-disclosure" : ""}`.trim()}
-        open
-      >
-        {hierarchical && (
-          <summary>
-            <span>
-              <strong>{t("RFQ version history", "询价版本记录")}</strong>
-              <small>{t(`${projectBatches.length} saved batch(es)`, `${projectBatches.length} 个已保存批次`)}</small>
-            </span>
-            <b aria-hidden="true">›</b>
-          </summary>
-        )}
-        <div>
-          <strong>{t("RFQ history", "RFQ 历史记录")}</strong>
-          <span>
-            {t(
-              "Generated drafts are saved automatically. Reopen a saved RFQ below.",
-              "生成草稿时自动保存，可在这里重新打开已保存的询价单。"
-            )}
-          </span>
-        </div>
-        {projectBatches.length ? (
-          <div className="admin-table-wrap">
-            <table className="admin-mini-table">
-              <thead>
-                <tr>
-                  <th>RFQ</th>
-                  <th>{t("Title", "标题")}</th>
-                  <th>{t("Version", "版本")}</th>
-                  <th>{t("Suppliers", "供应商")}</th>
-                  <th>{t("Status", "状态")}</th>
-                  <th>{t("Due", "截止")}</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {projectBatches.map((batch) => (
-                  <tr key={batch.id}>
-                    <td>{batch.rfq_code}</td>
-                    <td>{batch.title || "-"}</td>
-                    <td>
-                      v
-                      {batch.payload?.version ||
-                        versions.filter((file) => file.payload?.rfq_batch_id === batch.id).length ||
-                        "-"}
-                    </td>
-                    <td>{batch.supplier_count || batch.supplier_ids?.length || 0}</td>
-                    <td>{zh ? statusCn[batch.status] || batch.status : batch.status}</td>
-                    <td>{displayDate(batch.due_at, lang)}</td>
-                    <td>
-                      <button
-                        type="button"
-                        disabled={Boolean(busy)}
-                        onClick={() => {
-                          loadBatch(batch);
-                          window.requestAnimationFrame(() => {
-                            const preview = window.document.getElementById(`rfq-preview-${project.id}`);
-                            const details = preview?.querySelector(".ai-rfq-document-details");
-                            if (details) details.open = true;
-                            preview?.scrollIntoView({ behavior: "smooth", block: "start" });
-                          });
-                        }}
-                      >
-                        {t("Preview", "预览")}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="admin-empty-state">
-            {t("No RFQ documents saved for this project.", "当前项目尚未保存 RFQ 询价文件。")}
-          </div>
-        )}
-      </details>
     </div>
   );
 }

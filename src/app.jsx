@@ -4767,7 +4767,7 @@ function App() {
       stageIndexes: [5, 6, 7],
       titleCn: "供应商报价与最优报价",
       titleEn: "Supplier RFQ & Best Quote",
-      descCn: "生成并下载 RFQ Excel，自行邮件询价；收到回传后按供应商录入，进行报价比较并交 Cho 决策。",
+      descCn: "选择供应商发送询价，回收报价并比价，确认订单后跟进生产。",
       descEn: "Dispatch RFQs, compare supplier bids, and let Cho select the best offer."
     },
     {
@@ -6265,7 +6265,7 @@ function App() {
         await loadPrequoteWorkspace();
         await loadAdminOperationalData();
       }
-      setActiveAdminFlow("sourcing");
+      selectAdminFlow("sourcing");
     } catch (err) {
       console.error("Create RFQ draft failed:", err);
       setPrequoteNotice(`RFQ draft could not be saved: ${err.message || err}`);
@@ -9786,7 +9786,7 @@ function App() {
                 </button>
                 <button
                   className="btn-premium"
-                  onClick={liveRfqPackage ? () => setActiveAdminFlow("sourcing") : handleCreateRfqDraft}
+                  onClick={liveRfqPackage ? () => selectAdminFlow("sourcing") : handleCreateRfqDraft}
                   disabled={hasMissingInfo || !bomRows.length || !isIntakeApproved || intakeApprovalSaving}
                 >
                   {liveRfqPackage ? "Open RFQ workspace" : "Create RFQ package"}
@@ -10421,7 +10421,7 @@ function App() {
       ["BOM 与规格草稿", "BOM and specification draft"],
       ["Cho 技术审批", "Cho technical approval"],
       ["合规放行", "Compliance release"],
-      ["RFQ Excel 准备与下载", "RFQ Excel preparation and download"],
+      ["选择供应商并发送询价", "Choose suppliers and send the RFQ"],
       ["供应商回传与比价", "Supplier returns and comparison"],
       ["Cho 供应商决策", "Cho supplier decision"],
       ["生产启动", "Production kickoff"],
@@ -10457,9 +10457,7 @@ function App() {
           ? "由 Cho 批准技术资料并放行 RFQ"
           : "Cho to approve the technical package and release it for RFQ";
       if (stage === 6)
-        return lang === "Cn"
-          ? "确认询价单与供应商后下载 Excel，并使用自己的邮箱发送"
-          : "Confirm the RFQ and suppliers, download Excel, then send it from your own mailbox";
+        return lang === "Cn" ? "选择供应商并发送已审核的询价单" : "Choose suppliers and send the approved inquiry";
       if (stage === 7)
         return lang === "Cn"
           ? "把回传 Excel 录入对应供应商，再运行标准化比价"
@@ -10868,7 +10866,9 @@ function App() {
       intake: () => renderIntakeFlowWorkspace(intakeContext),
       sourcing: () => (
         <AdminWorkflowWorkspace
+          key={activeAdminProject?.id}
           flow="sourcing"
+          onNavigateFlow={selectAdminFlow}
           lang={lang}
           project={activeAdminProject}
           supabaseClient={getSupabaseBrowserClient()}
@@ -10927,30 +10927,33 @@ function App() {
         <div className="admin-status-board">
           {!consolidatedIntake && (
             <>
-              <div className="admin-board-heading">
-                <div>
-                  <span className="logo-badge">{lang === "Cn" ? "运营工作区" : "Operations Workspace"}</span>
-                  <h3>{flowTitle}</h3>
-                  <p>{flowDesc}</p>
+              {activeAdminFlow !== "sourcing" && (
+                <div className="admin-board-heading">
+                  <div>
+                    <span className="logo-badge">{lang === "Cn" ? "运营工作区" : "Operations Workspace"}</span>
+                    <h3>{flowTitle}</h3>
+                    <p>{flowDesc}</p>
+                  </div>
+                  <div className="admin-stage-chip-row" aria-label="Stage shortcuts">
+                    {flowStageIndexes.map((stageIndex) => {
+                      const stage = stages[stageIndex];
+                      return (
+                        <button
+                          key={stage.id}
+                          type="button"
+                          className={`admin-stage-chip ${currentStage.id === stage.id ? "active" : ""}`}
+                          onClick={() => handleStageChange(stageIndex)}
+                        >
+                          {stage.id}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="admin-stage-chip-row" aria-label="Stage shortcuts">
-                  {flowStageIndexes.map((stageIndex) => {
-                    const stage = stages[stageIndex];
-                    return (
-                      <button
-                        key={stage.id}
-                        type="button"
-                        className={`admin-stage-chip ${currentStage.id === stage.id ? "active" : ""}`}
-                        onClick={() => handleStageChange(stageIndex)}
-                      >
-                        {stage.id}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              )}
 
               <ClientChangeReview
+                hideWhenEmpty={activeAdminFlow === "sourcing"}
                 lang={lang}
                 projectId={activeAdminProject?.id}
                 supabaseClient={getSupabaseBrowserClient()}

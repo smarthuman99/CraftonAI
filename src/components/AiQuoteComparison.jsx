@@ -1,20 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { canAward } from "./sourcingWorkflow.mjs";
 import { callWorkflowAi, sha256Payload } from "./workflowAiClient";
 
 const money = (value, currency = "USD") =>
   new Intl.NumberFormat("en-US", { style: "currency", currency, maximumFractionDigits: 2 }).format(Number(value || 0));
-
-const timestamp = (row) => new Date(row?.updated_at || row?.received_at || row?.created_at || 0).getTime();
-
-const latestPerSupplier = (quotes) => {
-  const latest = new Map();
-  quotes.forEach((quote) => {
-    const key = quote.supplier_id || quote.supplier_name || quote.id;
-    const previous = latest.get(key);
-    if (!previous || timestamp(quote) >= timestamp(previous)) latest.set(key, quote);
-  });
-  return [...latest.values()];
-};
 
 const displayedRisks = (quote, zh) => {
   if (zh && quote.risksCn?.length) return quote.risksCn;
@@ -28,66 +17,31 @@ export default function AiQuoteComparison({
   lang,
   project,
   supabaseClient,
-  batches = [],
-  quotes = [],
-  projectFiles = [],
-  autoAnalyzeToken = "",
+  batch,
+  batchQuotes,
+  projectFiles,
+  autoAnalyzeToken,
   onChanged,
-  displayMode = "standard"
+  result,
+  candidateId,
+  onCandidate,
+  onConfirm,
+  onCollect,
+  selected,
+  locked,
+  onBusy
 }) {
   const zh = lang === "Cn";
   const t = (en, cn) => (zh ? cn : en);
-  const hierarchical = displayMode === "hierarchical";
-  const firstBatchWithQuotes = batches.find((batch) => quotes.some((quote) => quote.rfq_batch_id === batch.id));
-  const defaultBatchId = firstBatchWithQuotes?.id || batches[0]?.id || "";
-  const [batchId, setBatchId] = useState(defaultBatchId);
-  const [analysis, setAnalysis] = useState(null);
+  const batchId = batch.id;
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const lastAutoAnalyzeRef = useRef("");
-
-  const batchQuotes = useMemo(
-    () => latestPerSupplier(quotes.filter((quote) => quote.rfq_batch_id === batchId)),
-    [batchId, quotes]
-  );
-  const activeBatch = batches.find((batch) => batch.id === batchId);
-  const invitedSupplierCount = activeBatch?.supplier_ids?.length || 0;
   const minimumQuoteCount = 2;
-  const comparisonTargetCount = Math.max(minimumQuoteCount, invitedSupplierCount);
   const minimumMissingCount = Math.max(0, minimumQuoteCount - batchQuotes.length);
-  const invitedMissingCount = Math.max(0, invitedSupplierCount - batchQuotes.length);
-  const savedAnalysisFile = useMemo(
-    () =>
-      projectFiles.find(
-        (file) => file.file_group === "quote_analysis" && (!batchId || file.payload?.analysis?.rfqBatchId === batchId)
-      ) || null,
-    [batchId, projectFiles]
-  );
-  const savedAnalysisIsFresh = Boolean(
-    savedAnalysisFile &&
-    batchQuotes.length >= minimumQuoteCount &&
-    batchQuotes.every((quote) => quote.payload?.ai_analysis?.analysisHash === savedAnalysisFile.sha256)
-  );
-  const savedAnalysis = savedAnalysisIsFresh ? savedAnalysisFile?.payload?.analysis || null : null;
-  const staleAnalysis = Boolean(savedAnalysisFile && !savedAnalysisIsFresh && !analysis);
-  const result = analysis || savedAnalysis;
 
   useEffect(() => {
-    setAnalysis(null);
-    setMessage("");
-  }, [batchId]);
-
-  useEffect(() => {
-    setBatchId(defaultBatchId);
-    setAnalysis(null);
-  }, [defaultBatchId, project.id]);
-
-  useEffect(() => {
-    const requestedBatchId = String(autoAnalyzeToken || "").split(":")[0];
-    if (requestedBatchId && requestedBatchId !== batchId) {
-      setBatchId(requestedBatchId);
-      return;
-    }
+    if (result || selected || locked) return;
     if (
       !autoAnalyzeToken ||
       lastAutoAnalyzeRef.current === autoAnalyzeToken ||
@@ -99,7 +53,7 @@ export default function AiQuoteComparison({
     }
     lastAutoAnalyzeRef.current = autoAnalyzeToken;
     analyze();
-  }, [autoAnalyzeToken, batchId, batchQuotes.length]);
+  }, [autoAnalyzeToken, batchId, batchQuotes.length, locked, result, selected, busy]);
 
   async function analyze() {
     if (!batchId) return setMessage(t("Select an RFQ first.", "请先选择一份询价单。"));
@@ -112,6 +66,7 @@ export default function AiQuoteComparison({
       );
     }
     setBusy(true);
+    onBusy(true);
     setMessage("");
     try {
       const next = await callWorkflowAi(supabaseClient, {
@@ -119,6 +74,12 @@ export default function AiQuoteComparison({
         projectId: project.id,
         rfqBatchId: batchId
       });
+      if (
+        next.quotes.length !== batchQuotes.length ||
+        !next.quotes.every((row) => batchQuotes.some((quote) => quote.id === row.id))
+      ) {
+        throw new Error(t("Quotes changed. Refresh before comparing.", "报价已有变动，请刷新后再比价。"));
+      }
       const hash = await sha256Payload(next);
       const generatedAt = next.generation?.generatedAt || new Date().toISOString();
       const version =
@@ -170,7 +131,10 @@ export default function AiQuoteComparison({
               }
             }
           })
-          .eq("id", row.id);
+          .eq("id", row.id)
+          .eq("updated_at", source.updated_at)
+          .select("id")
+          .single();
       });
       const updateResults = await Promise.all(updates);
       const updateError = updateResults.find((entry) => entry.error)?.error;
@@ -190,263 +154,200 @@ export default function AiQuoteComparison({
         }
       });
       if (eventError) throw eventError;
-      setAnalysis(next);
-      setMessage(
-        t(
-          "Comparison saved to Supabase with scores, risks and an audit hash.",
-          "比价的评分、风险与审计哈希已保存到 Supabase。"
-        )
-      );
       await onChanged?.();
     } catch (error) {
       setMessage(error.message || String(error));
+      await onChanged?.();
     } finally {
       setBusy(false);
+      onBusy(false);
     }
   }
 
-  const resultWarnings = zh ? result?.warningsCn || result?.warnings || [] : result?.warnings || [];
-  const analysisMethod = result?.generation?.method;
-
-  return (
-    <div className={`ai-quote-workspace ${hierarchical ? "is-hierarchical" : ""}`.trim()}>
-      <div className="ai-workflow-commandbar">
-        <label>
-          <span>{t("RFQ batch", "询价批次")}</span>
-          <select value={batchId} onChange={(event) => setBatchId(event.target.value)}>
-            <option value="">{t("Select RFQ", "选择询价单")}</option>
-            {batches.map((batch) => (
-              <option key={batch.id} value={batch.id}>
-                {batch.rfq_code || batch.title} (
-                {latestPerSupplier(quotes.filter((quote) => quote.rfq_batch_id === batch.id)).length})
-              </option>
+  const warnings = zh ? result?.warningsCn || result?.warnings || [] : result?.warnings || [];
+  const candidate = batchQuotes.find((row) => row.id === candidateId);
+  const choice = candidate && canAward(candidate, result, batch) && result.quotes.find((q) => q.id === candidate.id);
+  const reason = zh ? result?.recommendation?.reasonCn : result?.recommendation?.reasonEn;
+  if (selected)
+    return (
+      <div className="buy-confirmed" role="status">
+        <strong>
+          {selected.supplier_name} · {money(selected.total_amount, selected.currency)} {selected.currency}
+        </strong>
+        <span>
+          {t("Lead time", "交期")} {selected.lead_time_days || "—"} {t("days", "天")}
+          {selected.payment_terms && (
+            <>
+              {" "}
+              · {t("Payment", "付款条件")} {selected.payment_terms}
+            </>
+          )}
+        </span>
+        {result?.quotes?.length > 0 && (
+          <details>
+            <summary>{t("View original comparison", "查看当时的比价结果")}</summary>
+            {result.quotes.map((row) => (
+              <p key={row.id}>
+                {row.supplierName} · {money(row.normalizedTotal, row.currency)} {row.currency} ·{" "}
+                {row.leadTimeDays || "—"} {t("days", "天")} · {row.totalScore} / 100
+                {row.id === selected.id && t(" · Selected", " · 中选")}
+              </p>
             ))}
-          </select>
-        </label>
-        <div>
-          <span className="ai-data-source">{t("QUOTE COMPARISON", "报价比较")}</span>
-          <button
-            type="button"
-            className="btn-premium"
-            disabled={busy || batchQuotes.length < minimumQuoteCount}
-            onClick={analyze}
-            title={
-              batchQuotes.length < minimumQuoteCount
-                ? t("At least two saved supplier returns are required.", "至少需要两份已保存的供应商回传。")
-                : t(
-                    "Normalize, score and recommend the best executable quotation.",
-                    "标准化、评分并推荐综合最优的可执行报价。"
-                  )
-            }
-          >
-            {busy
-              ? t("We are analyzing...", "正在分析...")
-              : result
-                ? t("Re-run comparison", "重新运行比价")
-                : t("Analyze quotations", "分析供应商报价")}
+          </details>
+        )}
+      </div>
+    );
+  if (minimumMissingCount)
+    return (
+      <div className="buy-inline">
+        <span>{t("At least two suppliers must reply before comparison.", "至少需要两家供应商的报价才能比价。")}</span>
+        <button type="button" className="buy-secondary" onClick={onCollect}>
+          {t("Collect quotes", "前往回收报价")}
+        </button>
+      </div>
+    );
+  return (
+    <div className="buy-compare">
+      {message && (
+        <div role="alert" className="admin-ops-notice error">
+          {message}
+        </div>
+      )}
+      {!result ? (
+        <div className="buy-inline" id="buy-compare" tabIndex={-1}>
+          <span>{t("Compare the latest quote from each supplier.", "每家只比较最新一份报价，修订后需重新比价。")}</span>
+          <button type="button" className="buy-primary" disabled={locked || busy} onClick={analyze}>
+            {busy ? t("Comparing…", "正在比价…") : t("Compare now", "开始比价")}
           </button>
         </div>
-      </div>
-
-      {message && (
-        <div className={`admin-ops-notice ${/saved|已保存/.test(message) ? "success" : "error"}`}>{message}</div>
-      )}
-      {staleAnalysis && (
-        <div className="admin-ops-notice error">
-          {t(
-            "A supplier quotation changed after the previous analysis. Re-run comparison before S08 approval.",
-            "上次分析后有供应商报价发生变化，请重新运行比价后再进入 S08 审批。"
-          )}
-        </div>
-      )}
-
-      {!result && (
-        <div className="ai-workflow-empty">
-          <strong>
-            {t(
-              `${batchQuotes.length}/${comparisonTargetCount} supplier quotations recorded`,
-              `已录入 ${batchQuotes.length}/${comparisonTargetCount} 份供应商报价`
-            )}
-          </strong>
-          <p>
-            {t(
-              minimumMissingCount
-                ? `Import and save ${minimumMissingCount} more supplier return(s). The comparison button unlocks after two suppliers are ready.`
-                : invitedMissingCount
-                  ? `${invitedMissingCount} invited supplier response(s) are still missing. You can run a preliminary comparison now and re-run it later.`
-                  : "All selected supplier returns are ready. Run comparison to normalize price, lead time, quality, reliability and commercial risk.",
-              minimumMissingCount
-                ? `还需导入并保存 ${minimumMissingCount} 份回传；至少两家供应商齐备后，比价按钮会启用。`
-                : invitedMissingCount
-                  ? `仍缺少 ${invitedMissingCount} 家受邀供应商回传；现在可以先运行阶段性比价，收到其余报价后再重新分析。`
-                  : "所有已选供应商报价均已齐备，可以统一比较价格、交期、质量、可靠性和商务风险。"
-            )}
-          </p>
-        </div>
-      )}
-
-      {result && (
+      ) : (
         <>
-          <div className="ai-analysis-provenance" data-method={analysisMethod || "unknown"}>
-            <strong>
-              {analysisMethod === "ai"
-                ? t("Narrative + verified scoring", "分析说明 + 可核验评分")
-                : t("Verified scoring fallback", "可核验规则评分")}
-            </strong>
-            <span>
-              {analysisMethod === "ai"
-                ? t("Prepared from verified quotation data", "根据已核实的报价资料整理")
-                : t(
-                    "The model narrative was unavailable; deterministic scoring and risk checks still completed.",
-                    "模型分析说明暂不可用，但确定性评分和风险检查已正常完成。"
-                  )}
-            </span>
-          </div>
-
-          {resultWarnings.map((warning) => (
-            <div key={warning} className="admin-ops-notice error">
+          {warnings.map((warning) => (
+            <p className="buy-note" key={warning}>
               {warning}
-            </div>
+            </p>
           ))}
-
-          {result.recommendation ? (
-            <section className="ai-recommendation-banner">
-              <div>
-                <span>{t("RECOMMENDED BEST VALUE", "推荐综合最优报价")}</span>
-                <h4>{result.recommendation.supplierName}</h4>
-                <p>{zh ? result.recommendation.reasonCn : result.recommendation.reasonEn}</p>
-              </div>
-              <div className="ai-recommendation-metrics">
-                <strong>{result.recommendation.totalScore}/100</strong>
-                <small>
-                  {t("Comparable total", "可比总价")}{" "}
-                  {money(result.recommendation.normalizedTotal, result.recommendation.currency)}
-                </small>
-                <small>
-                  {result.recommendation.isLowestPrice
-                    ? t("Also the lowest executable price", "同时也是最低可执行报价")
-                    : t(
-                        `Premium vs lowest: ${money(result.recommendation.pricePremiumVsLowest, result.recommendation.currency)}`,
-                        `较最低价高：${money(result.recommendation.pricePremiumVsLowest, result.recommendation.currency)}`
-                      )}
-                </small>
-              </div>
-            </section>
-          ) : (
-            <div className="admin-ops-notice error">
-              {t(
-                "Crafton completed the risk review but cannot recommend a supplier until currencies and blocking commercial issues are normalized.",
-                "已完成风险检查，但在币种及阻塞性商务问题统一前，暂不建议选择供应商。"
-              )}
+          {(!result.recommendation || !batchQuotes.some((q) => canAward(q, result, batch))) && (
+            <div className="buy-inline">
+              <span>
+                {t(
+                  "Check the RFQ currency and commercial terms before confirming.",
+                  "暂无可选报价，请检查询价币种、数量、材质和起订量。"
+                )}
+              </span>
+              <button type="button" className="buy-secondary" onClick={onCollect}>
+                {t("Review replies", "复核报价")}
+              </button>
             </div>
           )}
-
-          <details className="ai-comparison-details" open={!hierarchical ? true : undefined}>
-            {hierarchical && (
-              <summary>
-                <span>
-                  <strong>{t("Compare every quotation", "查看全部报价对比")}</strong>
-                  <small>
-                    {t(
-                      `${result.quotes.length} normalized offers with score evidence`,
-                      `${result.quotes.length} 份已标准化报价与评分依据`
+          <div
+            id="buy-choose"
+            className="buy-offers"
+            tabIndex={-1}
+            role="group"
+            aria-label={t("Choose supplier", "选择中选供应商")}
+          >
+            {result.quotes.map((row) => {
+              const source = batchQuotes.find((q) => q.id === row.id);
+              const eligible = canAward(source, result, batch);
+              const risks = displayedRisks(row, zh);
+              const score = row.scoreBreakdown;
+              const recommended = row.id === result.recommendation?.quoteId;
+              return (
+                <div className="buy-offer" key={row.id}>
+                  <label>
+                    <input
+                      type="radio"
+                      name="sourcing-offer"
+                      disabled={!eligible || locked}
+                      checked={candidateId === row.id}
+                      onChange={() => onCandidate(row.id)}
+                    />
+                    <span>
+                      <strong>{row.supplierName}</strong>
+                      <small>
+                        {!eligible
+                          ? t("Review required", "需复核")
+                          : recommended
+                            ? t("Recommended", "综合推荐")
+                            : row.quoteCode}
+                      </small>
+                    </span>
+                    <span>
+                      <small>{t("Total", "报价总额")}</small>
+                      <strong>
+                        {money(row.normalizedTotal, row.currency)} {row.currency}
+                      </strong>
+                    </span>
+                    <span>
+                      <small>{t("Lead time", "交期")}</small>
+                      {row.leadTimeDays
+                        ? t(`${row.leadTimeDays} days`, `${row.leadTimeDays} 天`)
+                        : t("Unknown", "未提供")}
+                    </span>
+                    <span>
+                      <small>{t("Score", "综合评分")}</small>
+                      {row.totalScore} / 100
+                    </span>
+                  </label>
+                  <details>
+                    <summary>
+                      {t("Terms and scoring", "商务条款与评分依据")} ·{" "}
+                      {t(`${risks.length} risks`, `${risks.length} 条风险`)}
+                    </summary>
+                    {recommended && reason && <p>{reason}</p>}
+                    <p>
+                      {t("Minimum order", "起订量")} {row.moq || "—"} · {t("Priced items", "明细覆盖率")}{" "}
+                      {row.lineItemCoverage}% · {t("Payment", "付款条件")} {row.paymentTerms || "—"}
+                    </p>
+                    {score && (
+                      <p>
+                        {t("Price", "价格")} {score.price} · {t("Lead time", "交期")} {score.leadTime} ·{" "}
+                        {t("Quality", "质量")} {score.quality} · {t("Reliability", "可靠性")} {score.reliability} ·{" "}
+                        {t("Terms", "商务")} {score.commercialCompleteness} · {t("Material", "材质")}{" "}
+                        {score.materialCompliance}
+                      </p>
                     )}
-                  </small>
-                </span>
-                <b aria-hidden="true">›</b>
-              </summary>
-            )}
-            <div className="admin-table-wrap">
-              <table className="admin-mini-table ai-comparison-table">
-                <thead>
-                  <tr>
-                    <th>{t("Overall rank", "综合排名")}</th>
-                    <th>{t("Supplier", "供应商")}</th>
-                    <th>{t("Price", "价格")}</th>
-                    <th>{t("MOQ / lead", "起订量 / 交期")}</th>
-                    <th>{t("Score evidence", "评分依据")}</th>
-                    <th>{t("Assessment", "分析")}</th>
-                    <th>{t("Risks", "风险")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.quotes.map((quote) => (
-                    <tr key={quote.id} className={quote.id === result.recommendation?.quoteId ? "recommended" : ""}>
-                      <td>
-                        <strong>#{quote.rank}</strong>
-                        <br />
-                        <small>{quote.totalScore}/100</small>
-                      </td>
-                      <td>
-                        <strong>{quote.supplierName}</strong>
-                        <br />
-                        <small>{quote.quoteCode}</small>
-                      </td>
-                      <td>
-                        <strong>{money(quote.normalizedTotal, quote.currency)}</strong>
-                        <br />
-                        <small>
-                          {quote.priceDeltaPercent == null
-                            ? t("currency not normalized", "币种未统一")
-                            : quote.priceDeltaPercent > 0
-                              ? `+${quote.priceDeltaPercent}%`
-                              : t("lowest", "最低")}
-                        </small>
-                      </td>
-                      <td>
-                        MOQ {quote.moq || "-"}
-                        <br />
-                        <small>
-                          {quote.leadTimeDays || "-"} {t("days", "天")} · {quote.lineItemCoverage}% BOM
-                        </small>
-                      </td>
-                      <td>
-                        <small>
-                          {t("Price", "价格")} {quote.scoreBreakdown.price} · {t("Lead", "交期")}{" "}
-                          {quote.scoreBreakdown.leadTime}
-                        </small>
-                        <br />
-                        <small>
-                          {t("Quality", "质量")} {quote.scoreBreakdown.quality} · {t("Reliability", "可靠性")}{" "}
-                          {quote.scoreBreakdown.reliability}
-                        </small>
-                        <br />
-                        <small>
-                          {t("Commercial", "商务")} {quote.scoreBreakdown.commercialCompleteness} ·{" "}
-                          {t("Material", "材质")} {quote.scoreBreakdown.materialCompliance}
-                        </small>
-                      </td>
-                      <td>
-                        {(zh ? quote.aiSummaryCn : quote.aiSummaryEn) && (
-                          <small className="ai-summary-line">{zh ? quote.aiSummaryCn : quote.aiSummaryEn}</small>
-                        )}
-                        {displayedAdvantages(quote, zh).map((advantage) => (
-                          <small key={advantage} className="ai-ok">
-                            + {advantage}
-                          </small>
-                        ))}
-                        {!(zh ? quote.aiSummaryCn : quote.aiSummaryEn) && !displayedAdvantages(quote, zh).length && (
-                          <small>{t("Verified score only", "仅显示可核验评分")}</small>
-                        )}
-                      </td>
-                      <td>
-                        {displayedRisks(quote, zh).length ? (
-                          displayedRisks(quote, zh).map((risk) => (
-                            <small key={risk} className="ai-risk-line">
-                              {risk}
-                            </small>
-                          ))
-                        ) : (
-                          <small className="ai-ok">{t("No material commercial risk", "未发现重大商业风险")}</small>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                    <p>{zh ? row.aiSummaryCn : row.aiSummaryEn}</p>
+                    {displayedAdvantages(row, zh).map((line) => (
+                      <p key={line}>{line}</p>
+                    ))}
+                    {risks.map((line) => (
+                      <p key={line}>{line}</p>
+                    ))}
+                  </details>
+                </div>
+              );
+            })}
+          </div>
+          {choice && (
+            <div className="buy-order" id="buy-order" tabIndex={-1}>
+              <strong>
+                {t("Confirm order", "确认订单")} · {choice.supplierName}
+              </strong>
+              <p>
+                {batch.rfq_code} · {money(choice.normalizedTotal, choice.currency)} {choice.currency} ·{" "}
+                {t("Lead time", "交期")} {choice.leadTimeDays || "—"} {t("days", "天")}
+              </p>
+              {displayedRisks(choice, zh).map((risk) => (
+                <p key={risk}>{risk}</p>
+              ))}
+              <p>
+                {t(
+                  "This records your choice and moves the order into production. No purchase order will be emailed.",
+                  "确认后将记录中选供应商并转入生产进度。系统不会向工厂发送采购订单。"
+                )}
+              </p>
+              <button
+                className="buy-primary"
+                type="button"
+                disabled={locked || busy}
+                onClick={() => onConfirm(candidate)}
+              >
+                {t("Confirm and move to production", "确认订单并转入生产")}
+              </button>
             </div>
-          </details>
-          <p className="ai-human-gate">{zh ? result.decisionNoteCn : result.decisionNoteEn}</p>
+          )}
         </>
       )}
     </div>

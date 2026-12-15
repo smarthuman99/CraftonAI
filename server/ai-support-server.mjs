@@ -7,7 +7,7 @@ import { createConciergeService } from "./lib/projectConcierge.mjs";
 import { supabaseConciergeStore } from "./lib/projectConciergeStore.mjs";
 import { createSupabaseAdmin } from "./lib/supabaseAdmin.mjs";
 import { createRfqDraft } from "./lib/rfqGenerator.mjs";
-import { dispatchRfqEmails, getRfqDispatchStatus } from "./lib/rfqDispatch.mjs";
+import { dispatchRfqEmails, dispatchApprovedWorkbook, getRfqDispatchStatus } from "./lib/rfqDispatch.mjs";
 import { buildEmailAttachmentsFromSupabase, enrichRfqContextFromSupabase } from "./lib/rfqSourceData.mjs";
 import { createQuoteAnalysis } from "./lib/quoteAnalyzer.mjs";
 import { createOperationsPlan } from "./lib/operationsAutomation.mjs";
@@ -112,6 +112,9 @@ const server = http.createServer(async (req, res) => {
       } else if (body.action === "rfq_dispatch_status") {
         await requireCraftonStaff(req);
         result = getRfqDispatchStatus();
+      } else if (body.action === "dispatch_rfq" && body.workbookId) {
+        const { supabase } = await requireCraftonStaff(req);
+        result = await dispatchApprovedWorkbook(supabase, body);
       } else if (body.action === "dispatch_rfq") {
         const { supabase } = await requireCraftonStaff(req);
         const sourceAttachments = await buildEmailAttachmentsFromSupabase({
