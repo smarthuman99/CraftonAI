@@ -29,6 +29,12 @@ docker exec traefik traefik version | head -1
 cp -p "$f" "$backup/edge.toml"
 cp -p "$envfile" "$backup/admin.env"
 old=$(readlink -f "$base/current" || true)
+# Compare the public site's pre-release status, including its private preview gate.
+main_status() {
+  curl -sS -o /dev/null -w '%{http_code}' --resolve thecrafton.com:443:127.0.0.1 https://thecrafton.com/
+}
+before=$(main_status)
+case "$before" in 200|301|302|303|307|308|401|403) ;; *) echo "Main site is not healthy"; exit 1;; esac
 changed=0
 rollback() {
   local code=$?
@@ -206,7 +212,7 @@ for n in {1..24}; do
 done
 test "$(curl -s -H "Host: $ip" "http://127.0.0.1/.well-known/acme-challenge/$probe")" = "$probe"
 unlink "$base/acme/.well-known/acme-challenge/$probe"
-curl -fsS --resolve thecrafton.com:443:127.0.0.1 https://thecrafton.com/ -o /dev/null
+test "$(main_status)" = "$before"
 echo "Existing domain and IP challenge verified"
 cat > "$base/private/cert" <<'CERT'
 #!/usr/bin/env bash
@@ -268,7 +274,7 @@ for n in {1..30}; do
 done
 curl -fsS --connect-to "$ip:443:127.0.0.1:443" "$origin/" | grep -q '供应商工作台'
 test "$(curl -s --connect-to "$ip:443:127.0.0.1:443" -o /dev/null -w '%{http_code}' "$origin/api/workspace")" = 401
-curl -fsS --resolve thecrafton.com:443:127.0.0.1 https://thecrafton.com/ -o /dev/null
+test "$(main_status)" = "$before"
 cat > /etc/systemd/system/supplier-cert.service <<UNIT
 [Unit]
 Description=Update supplier IP certificate
