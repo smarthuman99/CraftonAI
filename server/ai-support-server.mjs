@@ -1,4 +1,5 @@
 import http from "node:http";
+import { retryPdfIntake } from "./lib/intakePdfRetry.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -106,6 +107,9 @@ const server = http.createServer(async (req, res) => {
       } else if (body.action === "client_project_edit") {
         const { supabase, user } = await requireAuthenticatedUser(req);
         result = await clientProjectCommand({ supabase, user, body });
+      } else if (body.action === "retry_pdf_intake") {
+        const { supabase } = await requireCraftonStaff(req);
+        result = await retryPdfIntake(supabase, body);
       } else if (body.action === "generate_rfq") {
         const { supabase } = await requireCraftonStaff(req);
         const context = await enrichRfqContextFromSupabase({ supabase, context: body.context });

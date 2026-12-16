@@ -17,7 +17,8 @@ import {
   openPdfBatchReader,
   requireExcelRowEvidence
 } from "./lib/intakeSourceReader.mjs";
-import { analyzeOriginalPdf, maxOriginalPdfBytes } from "./lib/intakeOriginalPdf.mjs";
+import { analyzeOriginalPdf, blockedPdfRequest, maxOriginalPdfBytes } from "./lib/intakeOriginalPdf.mjs";
+import { readPdfSchedule, reconcilePdfSchedule } from "./lib/intakePdfSchedule.mjs";
 import { isJobAutomationActive } from "./lib/projectLifecycle.mjs";
 
 const supabase = createSupabaseAdmin();
@@ -71,6 +72,7 @@ async function claimQueuedJobs() {
       })
       .eq("id", job.id)
       .eq("status", job.status)
+      .eq("updated_at", job.updated_at)
       .select("*, intake_files(*), projects(*)")
       .single();
 
@@ -80,11 +82,12 @@ async function claimQueuedJobs() {
   return claimed;
 }
 
-async function updateReviewProgress(jobId) {
+async function updateReviewProgress(jobId, step = "risk_evidence_review") {
   const { error } = await supabase
     .from("intake_jobs")
-    .update({ locked_at: new Date().toISOString(), step: "risk_evidence_review" })
-    .eq("id", jobId);
+    .update({ locked_at: new Date().toISOString(), step })
+    .eq("id", jobId)
+    .eq("status", "processing");
   if (error) throw error;
 }
 
@@ -202,7 +205,8 @@ async function processJob(job) {
 
   const spreadsheet = result.source_reconciliation?.version === 2;
   const pdfHeld = result.processing?.mode === "original_pdf" && !result.items.length;
-  const syncDocument = spreadsheet || pdfHeld;
+  const pdfRetry = job.result_json?.processing?.retry_requested_at && result.processing?.mode === "original_pdf";
+  const syncDocument = spreadsheet || pdfHeld || pdfRetry;
   if (syncDocument) {
     await saveDocumentDraft(
       job,
@@ -214,7 +218,7 @@ async function processJob(job) {
   } else {
     await replaceDraftSpecs(project.id, ownerUserId, result.items);
   }
-  if (!pdfHeld) await replaceDraftPayments(project.id, ownerUserId, result.payments);
+  if (!pdfHeld && !pdfRetry) await replaceDraftPayments(project.id, ownerUserId, result.payments);
 
   await supabase.from("agent_logs").insert({
     project_id: project.id,
@@ -306,10 +310,27 @@ async function parsePdfWithGeminiDocument({ job, file, userId }) {
 
   try {
     const pages = Array.from({ length: reader.totalPages }, (_, index) => index + 1);
-    let result = await analyzeOriginalPdf({ job, file, buffer, pages });
-    if (result.visual_analysis?.status !== "completed") {
+    const reviewSource = await createReviewSource({
+      reader,
+      source: { sourceKind: "pdf", sourceBuffer: buffer },
+      file,
+      job
+    });
+    const { units, sourceMetadata } = reviewSource.context;
+    const manifest = !sourceMetadata?.textTruncated && pages.length <= 1000 ? readPdfSchedule(units) : null;
+    const nativeMatched = Boolean(manifest && !manifest.issues.length);
+    let result = await analyzeOriginalPdf({
+      job,
+      file,
+      buffer,
+      pages,
+      nativeMatched,
+      onProgress: () => updateReviewProgress(job.id, "pdf_document_analysis")
+    });
+    if (result.visual_analysis?.status !== "completed" && !nativeMatched) {
       return held(result, reader.totalPages);
     }
+    result = reconcilePdfSchedule(result, manifest, units);
     const classifiedPages = new Set(
       (result.document_analysis?.pages || []).map((page) => Number(page.source_page)).filter(Boolean)
     );
@@ -338,29 +359,40 @@ async function parsePdfWithGeminiDocument({ job, file, userId }) {
       };
     }
 
-    const reviewSource = await createReviewSource({
-      reader,
-      source: {
-        sourceKind: "pdf",
-        sourceBuffer: buffer
-      },
-      file,
-      job
-    });
     result = await runRiskBasedReview({
       result,
       context: reviewSource.context,
       readReviewUnits: reviewSource.readReviewUnits,
+      unavailableReason: blockedPdfRequest(result)
+        ? result.visual_analysis?.reason || "PDF visual service unavailable"
+        : "",
       onProgress: () => updateReviewProgress(job.id),
-      attachImages: (parsed) =>
-        attachRenderedItemCrops({
+      attachImages: async (parsed) => {
+        if (nativeMatched) {
+          // Only take the single embedded product image from a verified detail page.
+          // Ambiguous pages go through the existing reviewed crop path.
+          for (let offset = 0; offset < manifest.details.length; offset += 3) {
+            const ids = manifest.details.slice(offset, offset + 3).map((d) => d.page);
+            try {
+              const { images } = await reader.readPages(ids, { visualMode: "none" });
+              const single = images.filter(
+                (img) => ids.includes(img.page) && images.filter((other) => other.page === img.page).length === 1
+              );
+              parsed = await attachExtractedProductImages({ job, result: parsed, images: single, userId });
+            } catch {
+              console.warn("Embedded product images unavailable on PDF pages", ids);
+            }
+          }
+        }
+        return attachRenderedItemCrops({
           storage: supabase.storage,
           job,
           result: parsed,
           userId,
           getRenderedPage: reviewSource.getRenderedPage,
           onProgress: () => updateReviewProgress(job.id)
-        })
+        });
+      }
     });
 
     const qualityPassed = Boolean(result.items?.length) && result.quality_gate?.status !== "manual_review_required";
@@ -373,7 +405,7 @@ async function parsePdfWithGeminiDocument({ job, file, userId }) {
         state: qualityPassed ? "completed" : "manual_review_required",
         total_pages: reader.totalPages,
         completed_pages: pages.filter((p) => classifiedPages.has(p)),
-        batch_count: 1,
+        batch_count: result.pdf_submission?.batch_count || 1,
         item_count: result.items?.length || 0,
         quality_gate_passed: qualityPassed,
         completed_at: new Date().toISOString()
@@ -408,6 +440,8 @@ async function upsertProject(job, result) {
     projectQuery = userId ? projectQuery.eq("user_id", userId) : projectQuery.is("user_id", null);
     const { data: projectById, error: projectByIdError } = await projectQuery;
     if (projectByIdError) throw projectByIdError;
+    if (!projectById?.[0]) throw new Error("The linked project is unavailable for this owner.");
+    if (job.result_json?.processing?.retry_requested_at) return projectById[0];
     if (projectById?.[0]) {
       const { data: updated, error: updateError } = await supabase
         .from("projects")

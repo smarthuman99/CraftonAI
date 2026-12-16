@@ -341,6 +341,7 @@ export async function runRiskBasedReview({
   context,
   readReviewUnits,
   attachImages = async (r) => r,
+  unavailableReason = "",
   reviewBatch = requestGeminiDocumentReview,
   onProgress = async () => {}
 }) {
@@ -351,18 +352,24 @@ export async function runRiskBasedReview({
     plan = buildRiskReviewPlan(initial, context, result);
     const replies = [],
       failures = [];
+    if (unavailableReason) failures.push({ source_units: plan.source_units, reason: unavailableReason });
     const manifest = plan.item_indices.map((i) => ({
       item_ref: `REVIEW-ITEM-${i + 1}`,
       original_ref: refFor(result.items[i], i),
       item: result.items[i]
     }));
-    for (let offset = 0; offset < plan.source_units.length; offset += 3) {
+    for (let offset = 0; !unavailableReason && offset < plan.source_units.length; offset += 3) {
       const ids = plan.source_units.slice(offset, offset + 3);
       try {
         await onProgress({ state: "risk_evidence_review", pages: ids });
-        const batchIndices = context.nativeSpreadsheet
-          ? plan.item_indices.filter((i) => ids.includes(result.items[i].source_page) || !result.items[i].source_row_id)
-          : plan.item_indices;
+        const matchedPdf = result.pdf_reconciliation?.status === "matched";
+        const batchIndices = matchedPdf
+          ? plan.item_indices.filter((i) => result.items[i].source_pages.some((id) => ids.includes(id)))
+          : context.nativeSpreadsheet
+            ? plan.item_indices.filter(
+                (i) => ids.includes(result.items[i].source_page) || !result.items[i].source_row_id
+              )
+            : plan.item_indices;
         if (context.nativeSpreadsheet && !batchIndices.length && !plan.targets.some((t) => t.item_index === null))
           continue;
         const source = await readReviewUnits(ids, { itemIndices: batchIndices, result });
@@ -376,11 +383,14 @@ export async function runRiskBasedReview({
           "For each field flagged missing/unverified, explicitly record supported/conflict/not_in_source for EACH supplied source unit, including units with no relevant evidence. This allows the program to distinguish a complete absence search from an omitted check. Do not fabricate positive evidence to avoid reporting absence.",
           "For partial_dimensions, search for the missing axes or mattress thickness. If the complete dimensions are not in a supplied unit, return dimensions=not_in_source with an explanation of known dimensions and missing components; never discard the known partial dimensions or fabricate the missing height.",
           "optional uses values required, optional, mixed_required_optional or not_stated. Keep scheme labels separate. Find isolated labelled high-resolution product images and scheme alternatives, exclude whole-room scenes, IMG TBC/NO IMAGE/NO ARMCHAIR placeholders and similar-product substitutions. Photo coordinates reference a supplied visual source unit only. An empty response for irrelevant pages is valid, but do not claim all risks resolved merely from high confidence.",
-          `Risks to investigate: ${JSON.stringify(plan.targets)}`,
+          `Risks to investigate: ${JSON.stringify(plan.targets.filter((t) => t.item_index === null || batchIndices.includes(t.item_index)))}`,
+          matchedPdf
+            ? "Schedule and piece pages already agree. Review only listed references visible on these pages. Report contradictions with their exact REF. Do not expand components of a set or cluster into extra quantities."
+            : "",
           context.nativeSpreadsheet
             ? "This is a native Excel review. EXCEL WORKSHEET REGION images show the surrounding cells and image placement for merged headers, spanning images and footnotes. Use them for layout context only. For quantities and item codes check the original source cells. Keep ambiguous photo or footnote ownership unresolved. Do not produce PDF crop coordinates for worksheet regions or standalone photos. Existing native image mappings and raw cell evidence are authoritative."
             : "",
-          `Existing manifest: ${JSON.stringify(context.nativeSpreadsheet ? manifest.filter((m) => batchIndices.some((i) => m.item_ref === `REVIEW-ITEM-${i + 1}`)) : manifest)}`,
+          `Existing manifest: ${JSON.stringify(manifest.filter((_, index) => batchIndices.includes(plan.item_indices[index])))}`,
           `SOURCE UNITS: ${JSON.stringify(source.units.map((u) => ({ source_unit: u.id, label: u.label, text: u.text })))}`,
           "Return JSON matching the supplied contract."
         ].join("\n");
@@ -393,7 +403,11 @@ export async function runRiskBasedReview({
           throw new Error("Second-pass output is incomplete.");
         replies.push({ ids, source, reply });
       } catch (error) {
-        failures.push({ source_units: ids, reason: clean(error.message) });
+        failures.push({
+          source_units: ids,
+          reason: error.status ? "Review request failed (HTTP " + error.status + ")" : clean(error.message)
+        });
+        if ([401, 402, 403, 429].includes(error.status)) break;
       }
     }
     next = mergeRiskReviewReplies(next, { context, plan, replies, failures });

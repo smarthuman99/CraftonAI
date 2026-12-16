@@ -71,6 +71,7 @@ import {
 } from "../shared/intakeClarificationQuestions.mjs";
 import { answerAt, answerBatchKey, collectBatchAnswers } from "./intakeAnswerBatch.mjs";
 import { callWorkflowAi } from "./components/workflowAiClient.js";
+import { canRetryPdf, pdfRetryMessage } from "../shared/pdfIntakeRetry.mjs";
 import "./components/projectSupport.css";
 const ProjectSupportWidget = deferredWorkspace(() => import("./components/ProjectSupportWidget.jsx"));
 const SupportReviewWorkspace = deferredWorkspace(() => import("./components/SupportReviewWorkspace.jsx"));
@@ -1133,6 +1134,7 @@ function App() {
   const [reviewNote, setReviewNote] = useState("");
   const [prequoteNotice, setPrequoteNotice] = useState("");
   const [intakeApprovalSaving, setIntakeApprovalSaving] = useState(false);
+  const [pdfRetrySaving, setPdfRetrySaving] = useState(false);
   const [intakeBomDraftGenerated, setIntakeBomDraftGenerated] = useState(false);
   const [verifiedBom, setVerifiedBom] = useState(null);
   const [intakeBomDraftSaving, setIntakeBomDraftSaving] = useState(false);
@@ -8499,28 +8501,66 @@ function App() {
       { code: "S05", label: "RFQ", detail: liveRfqPackage ? "Package ready" : "Not started" }
     ];
     const changesProjectId = draft?.projectId || selectedJob?.project_id;
-    const step = intakeNextStep({
-      changes: dbConnected && changesProjectId && selectedProject?.openChangeRequests,
-      held: heldReviewJobs.length,
-      questionStage: mainQuestionSource?.view.stage,
-      approved: isIntakeApproved,
-      rfqReady: Boolean(liveRfqPackage || (!dbConnected && draft?.reviewStatus === "rfq_ready" && draft.rfqDraft)),
-      hasItems: bomRows.length > 0,
-      checkEmptySource: hasSpecificationEvidence && !draft?.questions?.length,
-      missing: hasMissingInfo && Boolean(mainQuestionSource),
-      bomReady
-    });
+    const failedPdf = dbConnected && projectJobs.find(canRetryPdf);
+    const retryingPdf =
+      dbConnected &&
+      projectJobs.find(
+        (job) => job.result_json?.processing?.retry_requested_at && ["queued", "processing"].includes(job.status)
+      );
+    const retryPdf = async () => {
+      if (!failedPdf || pdfRetrySaving) return;
+      setPdfRetrySaving(true);
+      setIntakeBomDraftMessage("");
+      try {
+        await callProjectSupport({
+          action: "retry_pdf_intake",
+          jobId: failedPdf.id,
+          projectId: failedPdf.project_id,
+          fileId: failedPdf.intake_file_id,
+          updatedAt: failedPdf.updated_at
+        });
+        setPrequoteNotice(
+          label(
+            "已提交原件，识别完成后请核对型号和数量。",
+            "Original queued. Check references and quantities when processing finishes."
+          )
+        );
+      } catch {
+        setPrequoteNotice(
+          label("未能确认重试，请刷新查看任务状态。", "Retry could not be confirmed. Refresh to check the job.")
+        );
+      } finally {
+        setPdfRetrySaving(false);
+        await loadPrequoteWorkspace({ background: true });
+      }
+    };
+    const step = retryingPdf
+      ? "pdfBusy"
+      : failedPdf
+        ? "pdfRetry"
+        : intakeNextStep({
+            changes: dbConnected && changesProjectId && selectedProject?.openChangeRequests,
+            held: heldReviewJobs.length,
+            questionStage: mainQuestionSource?.view.stage,
+            approved: isIntakeApproved,
+            rfqReady: Boolean(
+              liveRfqPackage || (!dbConnected && draft?.reviewStatus === "rfq_ready" && draft.rfqDraft)
+            ),
+            hasItems: bomRows.length > 0,
+            checkEmptySource: hasSpecificationEvidence && !draft?.questions?.length,
+            missing: hasMissingInfo && Boolean(mainQuestionSource),
+            bomReady
+          });
     const questionStep = ["ask", "review", "waiting", "processing"].includes(step);
-    const intakeProgressIndex =
-      step === "source"
-        ? 0
-        : ["rfq", "sourcing"].includes(step)
-          ? 4
-          : step === "approval"
-            ? 3
-            : ["bom", "checkBom"].includes(step)
-              ? 2
-              : 1;
+    const intakeProgressIndex = ["source", "pdfRetry", "pdfBusy"].includes(step)
+      ? 0
+      : ["rfq", "sourcing"].includes(step)
+        ? 4
+        : step === "approval"
+          ? 3
+          : ["bom", "checkBom"].includes(step)
+            ? 2
+            : 1;
     const reviewCount = mainQuestionSource?.view.entries.filter((q) => q.state === "answered").length || 0;
     const specialCount = pendingRequirements(mainQuestionSource?.job.result_json).length;
     const heldCount = heldReviewJobs.reduce(
@@ -8528,6 +8568,15 @@ function App() {
       0
     );
     const steps = {
+      pdfRetry: [label("重新识别", "Retry extraction"), failedPdf && pdfRetryMessage(failedPdf, label), retryPdf],
+      pdfBusy: [
+        label("刷新进度", "Refresh status"),
+        label(
+          "正在核对原件，无需重复提交。完成后请核对型号和数量。",
+          "Processing the original PDF. Check references and quantities when ready."
+        ),
+        () => loadPrequoteWorkspace({ background: true })
+      ],
       review: [
         specialCount
           ? label("处理特殊要求", "Review special requirements")
@@ -8633,6 +8682,8 @@ function App() {
     const nextTitle =
       {
         waiting: label("等待客户回复", "Awaiting client reply"),
+        pdfRetry: label("PDF 识别未完成", "PDF extraction incomplete"),
+        pdfBusy: label("正在重新识别 PDF", "Reprocessing PDF"),
         processing: label("正在整理回复", "Processing answers"),
         changes: label("客户变更申请", "Client change requests"),
         rows: label("来源行待核对", "Source rows to check"),
@@ -8643,9 +8694,11 @@ function App() {
         checkBom: label("核对家具规格", "Check furniture specifications")
       }[step] ||
       (questionStep ? label("订单问题", "Order questions") : adminText(intakeStages[intakeProgressIndex].label, lang));
-    const progressOnly = step === "waiting" || step === "processing";
-    const working = intakeApprovalSaving || intakeBomDraftSaving;
+    const progressOnly = step === "waiting" || step === "processing" || step === "pdfBusy";
+    const working = intakeApprovalSaving || intakeBomDraftSaving || pdfRetrySaving;
     const canApprove =
+      !failedPdf &&
+      !retryingPdf &&
       bomReady &&
       bomRows.length > 0 &&
       !heldCount &&
