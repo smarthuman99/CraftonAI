@@ -194,7 +194,21 @@ export function quotaSummary(status, payload, retryAfter) {
   const numbers=violations.map(v=>v?.quotaValue).filter(v=>/^\d{1,12}$/.test(String(v))).map(Number);
   const retry=details.map(d=>d?.retryDelay).find(v=>/^\d{1,6}(?:\.\d+)?s$/.test(v||""));
   const scope=text.toLowerCase().replace(/[^a-z0-9]/g,"");
+  const markers = [
+    "billingaccount","billingtier","tierlimit","tiercap","spendingtier","accountspend",
+    "accountmonthly","accountlevel","accountlimit","billingcycle","linkedprojects",
+    "allprojects","acrossprojects","perbillingaccount","billingspend","accountcap","billinglimit",
+    "projectspend","projectlimit","projectmonthly","projectlevel","projectcap","projectbudget",
+    "perproject","projecthas","yourproject","projectsspend","thisproject","projectreached","projectexceeded",
+    "projectsyou","configured","userdefined","customcap","hardlimit","tier1","tier2","tier3",
+    "monthlyspend","spendcap","spendingcap","spendlimit","spendinglimit","exceeded","reached",
+    "edityour","editspend","increasethe","increaseyour","upgrade","requestahigher",
+    "nextmonth","nextbillingcycle","reset","aistudiogooglecomspend","aistudiogooglecombilling"
+  ].filter(label=>scope.includes(label));
+  const causes=details.map(d=>d?.reason).filter(v=>/^(?:(?:GEMINI|API|BILLING|ACCOUNT|TIER|SPEND|SPENDING|BUDGET|MONTHLY|LIMIT|CAP|QUOTA|EXHAUSTED|EXCEEDED|HARD|PROJECT|USER|DEFINED|REACHED|RESOURCE|PER|COST|PAID|FREE|RATE|DISABLED|SUSPENDED|RATION)_?){1,16}$/.test(v||""));
   return {
+    markers,causes,projectMention:scope.includes("project"),accountMention:scope.includes("account"),
+    tierMention:scope.includes("tier"),budgetMention:scope.includes("budget"),
     status,exhausted:error.status==="RESOURCE_EXHAUSTED",
     limits:[...new Set(numbers)],
     zeroLimit:/\blimit\s*[:=]\s*0\b/i.test(text)||numbers.includes(0),
@@ -218,7 +232,7 @@ async function inspectQuota(env) {
   const intake=env.GEMINI_VISION_MODEL||"gemini-3.6-flash";
   report("drawing_route", { mode:["native","adaptive","png_trace","legacy"].includes(mode)?mode:"unknown" });
   // Minimal text only. No access to the job database, no images, no retries.
-  const models=new Set(mode==="png_trace"?[intake]:[primary,intake]);
+  const models=new Set(mode==="png_trace"?[intake]:[primary]);
   for(const model of models){
     if(!/^gemini-[a-z0-9.-]{1,52}$/.test(model)||/image|tts|audio|video/.test(model)) continue;
     try {
