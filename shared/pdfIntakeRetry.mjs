@@ -36,6 +36,11 @@ export function canRetryPdf(job) {
 
 export function pdfRetryMessage(job, label) {
   const r = job.result_json;
+  if (r.quality_gate?.http_status === 429)
+    return label(
+      "识别服务暂时限流，请稍后重试，无需重新上传。",
+      "The service is rate limited. Retry later using the saved PDF."
+    );
   const reason = r.visual_analysis?.reason || r.quality_gate?.reason;
   if (reason === "pdf_original_submission_failed")
     return label(

@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { PDFDocument } from "pdf-lib";
-import { buildPaymentSchedule, parseIntakeBrief } from "./intakeProcessor.mjs";
+import { buildPaymentSchedule, parseIntakeBrief, retryAfterMs } from "./intakeProcessor.mjs";
 import { compactPdf } from "./intakePdfCompact.mjs";
 import { createPageBatches } from "./intakeBatchProcessor.mjs";
 
@@ -52,7 +52,7 @@ export async function analyzeOriginalPdf({
         status = Number(error.status) || 0;
         stage = error.stage || "analysis";
         result = await hold(status === 402 ? "gemini_payment_required" : "pdf_original_submission_failed");
-        result.quality_gate = { ...result.quality_gate, http_status: status, stage };
+        result.quality_gate = { ...result.quality_gate, http_status: status, stage, retry_after_ms: error.retryAfter };
       }
       const completed = result.visual_analysis?.status === "completed";
       attempts.push({
@@ -64,7 +64,10 @@ export async function analyzeOriginalPdf({
       });
       if (completed || (blockedPdfRequest(result) && status !== 429) || !transient(status) || attempt >= 1)
         return result;
-      await wait(status === 429 ? 5000 : 1200);
+      const retryAfter = result.quality_gate?.retry_after_ms;
+      // Do not hold a worker for long quota resets, or retry ahead of the provider's window.
+      if (retryAfter > 120000) return result;
+      await wait(retryAfter || (status === 429 ? 60000 : 1200));
     }
   }
   let result = await submit(prepared.buffer, pages.length);
@@ -205,7 +208,8 @@ async function withUploadedPdf(buffer, generate) {
       signal: AbortSignal.timeout(30000)
     });
     const upload = start.headers.get("x-goog-upload-url");
-    if (!start.ok || !upload) throw Object.assign(new Error("upload_start_failed"), { status: start.status });
+    if (!start.ok || !upload)
+      throw Object.assign(new Error("upload_start_failed"), { status: start.status, retryAfter: retryAfterMs(start) });
     stage = "upload_finalize";
     const response = await fetch(upload, {
       method: "POST",
@@ -213,7 +217,8 @@ async function withUploadedPdf(buffer, generate) {
       body: buffer,
       signal: AbortSignal.timeout(120000)
     });
-    if (!response.ok) throw Object.assign(new Error("upload_failed"), { status: response.status });
+    if (!response.ok)
+      throw Object.assign(new Error("upload_failed"), { status: response.status, retryAfter: retryAfterMs(response) });
     let resource = (await response.json()).file;
     if (!/^files\/[\w-]+$/.test(resource?.name)) throw new Error("invalid_upload_response");
     name = resource.name;
@@ -222,14 +227,22 @@ async function withUploadedPdf(buffer, generate) {
     while (resource.state === "PROCESSING" && Date.now() < deadline) {
       await delay(1500);
       const state = await fetch(base + "/" + name, { headers, signal: AbortSignal.timeout(15000) });
-      if (!state.ok) throw Object.assign(new Error("file_state_unavailable"), { status: state.status });
+      if (!state.ok)
+        throw Object.assign(new Error("file_state_unavailable"), {
+          status: state.status,
+          retryAfter: retryAfterMs(state)
+        });
       resource = await state.json();
     }
     if (!resource.uri || resource.state !== "ACTIVE") throw new Error("file_not_ready");
     stage = "analysis";
     return await generate(resource.uri);
   } catch (error) {
-    throw Object.assign(new Error("PDF submission failed"), { stage, status: error.status });
+    throw Object.assign(new Error("PDF submission failed"), {
+      stage,
+      status: error.status,
+      retryAfter: error.retryAfter
+    });
   } finally {
     if (name) {
       try {

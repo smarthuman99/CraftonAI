@@ -539,7 +539,8 @@ export function mergeRiskReviewReplies(result, { context, plan, replies, failure
   const items = result.items.map((item, index) => {
     const bucket = collected.get(index);
     if (!bucket) return item;
-    if (!bucket.seen) bucket.conflicts.push("No review returned for the targeted item.");
+    // A service failure is a document-level hold, not a contradiction on every item.
+    if (!bucket.seen && !failures.length) bucket.conflicts.push("No review returned for the targeted item.");
     const next = {
       ...item,
       field_evidence: [...list(item.field_evidence)],

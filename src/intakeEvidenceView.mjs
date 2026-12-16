@@ -6,6 +6,14 @@ export function buildIntakeEvidenceView(result = {}) {
   const gate = result?.evidence_gate?.final;
   if (!gate) return null;
   const review = result.risk_review || {};
+  const matched = result.pdf_reconciliation?.status === "matched" ? result.pdf_reconciliation : null;
+  const visualPending = Boolean(matched && review.status === "failed");
+  const rateLimited =
+    visualPending &&
+    (result.quality_gate?.http_status === 429 || list(review.failures).some((f) => /HTTP 429\b/.test(f.reason)));
+  // Older jobs logged one synthetic conflict per item when the service never
+  // returned a review. Keep the file-level hold and all actual source conflicts.
+  const noReply = (message) => visualPending && /(?:^|: )No review returned for the targeted item\.$/.test(message);
   const routing = result.review_routing || {};
   const completeness = result.completeness_review || {};
   const risks = [
@@ -26,8 +34,14 @@ export function buildIntakeEvidenceView(result = {}) {
     const item = held?.item || result.items?.[index] || {};
     const fields = list(row.fields);
     const pendingFields = fields.filter((field) => !supportedStatuses.has(field.status));
-    const conflicts = list(item.review_conflicts);
-    const rowRisks = risks.filter((risk) => Number.isInteger(risk.item_index) && risk.item_index === row.item_index);
+    const conflicts = list(item.review_conflicts).filter((message) => !noReply(message));
+    const serviceOnly = !conflicts.length && list(item.review_conflicts).some(noReply);
+    const rowRisks = risks.filter(
+      (risk) =>
+        Number.isInteger(risk.item_index) &&
+        risk.item_index === row.item_index &&
+        !(serviceOnly && risk.code === "source_conflict")
+    );
     return {
       ...row,
       item,
@@ -42,9 +56,16 @@ export function buildIntakeEvidenceView(result = {}) {
   const projectRisks = risks.filter(
     (risk) => !Number.isInteger(risk.item_index) || !rows.some((row) => row.item_index === risk.item_index)
   );
-  const findings = list(review.issues);
+  const findings = list(review.issues).filter((message) => !noReply(message));
   const failures = list(review.failures);
-  const questions = list(routing.proposed_client_questions);
+  const questions = list(routing.proposed_client_questions).filter(
+    (q) =>
+      !(
+        visualPending &&
+        q ===
+          "Automated PDF visual extraction was not completed. Crafton must review the source PDF or retry the visual worker before requesting client clarification."
+      )
+  );
   const pendingRows = rows.filter((row) => row.pending);
   const needsReview =
     gate.status !== "passed" ||
@@ -57,6 +78,9 @@ export function buildIntakeEvidenceView(result = {}) {
     failures.length > 0 ||
     questions.length > 0;
   return {
+    matched,
+    visualPending,
+    rateLimited,
     gate,
     review,
     routing,

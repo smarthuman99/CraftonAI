@@ -8,9 +8,36 @@ import { analyzeOriginalPdf } from "./intakeOriginalPdf.mjs";
 import { readPdfSchedule, reconcilePdfSchedule } from "./intakePdfSchedule.mjs";
 import { retryPdfIntake } from "./intakePdfRetry.mjs";
 import { canRetryPdf } from "../../shared/pdfIntakeRetry.mjs";
-import { evidenceSupported } from "./intakeRiskReview.mjs";
+import { evidenceSupported, runRiskBasedReview } from "./intakeRiskReview.mjs";
 
 const file = { original_name: "sample.pdf", mime_type: "application/pdf" };
+
+test("rate limits respect Retry-After and retain matched counts without manufacturing item conflicts", async (t) => {
+  configure(t);
+  const waits = [];
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 429, headers: { "retry-after": "45" } }));
+  const raw = await analyzeOriginalPdf({
+    buffer: Buffer.from("pdf"),
+    pages: [1, 2, 3, 4],
+    nativeMatched: true,
+    file,
+    job: {},
+    wait: async (ms) => waits.push(ms)
+  });
+  assert.equal(globalThis.fetch.mock.callCount(), 2);
+  assert.deepEqual(waits, [45000]);
+  const result = reconcilePdfSchedule(raw, readPdfSchedule(sheet), sheet);
+  const reviewed = await runRiskBasedReview({
+    result,
+    context: { units: sheet, sourceKind: "pdf" },
+    unavailableReason: "rate limited"
+  });
+  assert.equal(reviewed.review_routing.route, "internal_review");
+  assert.equal(reviewed.risk_review.status, "failed");
+  assert.equal(reviewed.pdf_reconciliation.pieces, 3);
+  assert.deepEqual(reviewed.risk_review.issues, []);
+  assert.ok(reviewed.items.every((i) => !i.review_conflicts.length));
+});
 function configure(t) {
   const key = process.env.GEMINI_API_KEY;
   process.env.GEMINI_API_KEY = "fixture";

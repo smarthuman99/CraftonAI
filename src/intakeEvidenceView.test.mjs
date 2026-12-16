@@ -3,6 +3,30 @@ import assert from "node:assert/strict";
 import { buildIntakeEvidenceView, evidenceItemLabel, evidenceNextStep } from "./intakeEvidenceView.mjs";
 
 const field = (status, name = "material") => ({ field: name, value: "Oak", status });
+
+test("a rate limit leaves matched counts visible without inventing source conflicts", () => {
+  const result = fixture();
+  const missing = "No review returned for the targeted item.";
+  result.pdf_reconciliation = { status: "matched", lines: 2, pieces: 5 };
+  result.quality_gate = { http_status: 429 };
+  result.risk_review = {
+    status: "failed",
+    issues: ["OF01: " + missing, "Check material"],
+    failures: [{ reason: "unavailable" }]
+  };
+  result.items[0].review_conflicts = [missing];
+  result.items[1].review_conflicts = [missing, "Check material"];
+  result.evidence_gate.final.unresolved_risks = [0, 1].map((item_index) => ({ item_index, code: "source_conflict" }));
+  const view = buildIntakeEvidenceView(result);
+  assert.equal(view.rateLimited, true);
+  assert.equal(view.matched.pieces, 5);
+  assert.equal(view.needsReview, true);
+  assert.deepEqual(view.rows[0].risks, []);
+  assert.deepEqual(view.findings, ["Check material"]);
+  assert.equal(view.rows[1].risks[0].code, "source_conflict");
+  assert.deepEqual(view.rows[1].conflicts, ["Check material"]);
+  assert.deepEqual(result.items[0].review_conflicts, [missing]);
+});
 function fixture() {
   return {
     items: [

@@ -157,6 +157,13 @@ export default function IntakeEvidenceReview({
         "Open Order questions and select the details the client still needs to provide."
       );
     if (step === "source" || step === "records" || step === "notes") {
+      if (view.visualPending) {
+        const { lines, pieces } = view.matched;
+        return label(
+          `原件汇总表与单品页一致，共 ${lines} 款、${pieces} 件。${view.rateLimited ? "识别服务限流，" : ""}图片尚未完成复核。请对照原件核对图片和待确认的规格，无需重新上传。`,
+          `The schedule and detail pages agree on ${lines} items (${pieces} pieces). ${view.rateLimited ? "The service reached its rate limit. " : ""}Check photos and outstanding specifications against the original. No new upload is needed.`
+        );
+      }
       if (readFailure)
         return label(
           "部分原文件未能完整读取，请先核实文件是否齐全。",
@@ -212,11 +219,13 @@ export default function IntakeEvidenceReview({
             <strong>{sourceName || label("资料核对", "Document checks")}</strong>
             <span>
               {readOnly} ·{" "}
-              {pendingRows.length
-                ? label(`${pendingRows.length} 项家具待核对`, `${pendingRows.length} items to check`)
-                : needsReview
-                  ? label("项目待核对", "Project review needed")
-                  : label("已完成", "Complete")}
+              {view.visualPending
+                ? label("原件数量已核对 · 图片待复核", "Counts matched · Photos need review")
+                : pendingRows.length
+                  ? label(`${pendingRows.length} 项家具待核对`, `${pendingRows.length} items to check`)
+                  : needsReview
+                    ? label("项目待核对", "Project review needed")
+                    : label("已完成", "Complete")}
             </span>
           </div>
         </div>
@@ -338,7 +347,7 @@ export default function IntakeEvidenceReview({
                   {expandIcon}
                 </summary>
                 <div className="evidence-group-body">
-                  {readFailure && (
+                  {readFailure && !view.visualPending && (
                     <p>{label("部分原文件未能完整复核。", "Some source files could not be fully checked.")}</p>
                   )}
                   {(projectRisks.length > 0 || findings.length > 0) && (

@@ -24,12 +24,13 @@ const DIMENSION_PATTERN =
 export async function parseIntakeBrief({ job, file, sourceText = "", sourceMedia = null, mediaIssue = "" }) {
   if (isDirectPdfMedia(sourceMedia)) {
     let reason = mediaIssue || (!process.env.GEMINI_API_KEY ? "vision_not_configured" : "");
-    let httpStatus;
+    let httpStatus, retryAfter;
     if (!reason) {
       try {
         return await parseWithGeminiVision({ job, file, sourceText, sourceMedia });
       } catch (error) {
         httpStatus = error.status || 0;
+        retryAfter = error.retryAfter;
         reason = error.status === 402 ? "gemini_payment_required" : "pdf_original_analysis_failed";
         console.warn("Whole PDF analysis failed:", reason);
       }
@@ -38,7 +39,7 @@ export async function parseIntakeBrief({ job, file, sourceText = "", sourceMedia
     return {
       ...addManualPdfVisionReview(draft, { file, sourceMedia, reason }),
       review_routing: { route: "internal_review" },
-      quality_gate: { status: "manual_review_required", reason, http_status: httpStatus }
+      quality_gate: { status: "manual_review_required", reason, http_status: httpStatus, retry_after_ms: retryAfter }
     };
   }
   let visionIssue = cleanField(mediaIssue);
@@ -352,6 +353,13 @@ export async function requestGeminiDocumentReview({ prompt, sourceMedia, schema 
   throw lastError;
 }
 
+export function retryAfterMs(response) {
+  const hint = response.headers?.get("retry-after");
+  if (!hint) return undefined;
+  const delay = /^\d+$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now();
+  return Number.isFinite(delay) && delay > 0 ? delay : undefined;
+}
+
 async function requestGeminiJson({ url, headers, body, timeoutMs }) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -369,7 +377,10 @@ async function requestGeminiJson({ url, headers, body, timeoutMs }) {
 
   if (!response.ok) {
     const responseBody = (await response.text()).slice(0, 1200);
-    throw Object.assign(new Error(`HTTP ${response.status}: ${responseBody}`), { status: response.status });
+    throw Object.assign(new Error(`HTTP ${response.status}: ${responseBody}`), {
+      status: response.status,
+      retryAfter: retryAfterMs(response)
+    });
   }
   return response.json();
 }
