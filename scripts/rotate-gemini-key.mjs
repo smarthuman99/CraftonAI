@@ -182,6 +182,58 @@ function restartWorkers() {
   }
 }
 
+// This diagnostic reports only quota categories. Never return customer input,
+// provider-generated content, project identifiers, keys or raw error messages.
+export function quotaSummary(status, payload, retryAfter) {
+  const error=payload?.error||{};
+  const details=Array.isArray(error.details)?error.details:[];
+  const violations=details.flatMap(d=>Array.isArray(d?.violations)?d.violations:[]);
+  const read=String(error.message||"");
+  const text=[read,...violations.flatMap(v=>[v?.quotaId,v?.quotaMetric,v?.description]),
+    ...details.flatMap(d=>[d?.reason,d?.metadata?.quota_limit,d?.metadata?.quota_metric])].join(" ");
+  const numbers=violations.map(v=>v?.quotaValue).filter(v=>/^\d{1,12}$/.test(String(v))).map(Number);
+  const retry=details.map(d=>d?.retryDelay).find(v=>/^\d{1,6}(?:\.\d+)?s$/.test(v||""));
+  const scope=text.toLowerCase().replace(/[^a-z0-9]/g,"");
+  return {
+    status,exhausted:error.status==="RESOURCE_EXHAUSTED",
+    limits:[...new Set(numbers)],
+    zeroLimit:/\blimit\s*[:=]\s*0\b/i.test(text)||numbers.includes(0),
+    freeTier:/freetier/.test(scope),paidTier:/paidtier/.test(scope),
+    minute:/perminute|per1minute/.test(scope),day:/perday/.test(scope),
+    spend:/spend|spending|costlimit|budget/.test(scope),
+    monthly:/month/.test(scope),prepay:/prepay|prepaid/.test(scope),
+    credits:/credit|balance/.test(scope),billing:/billing/.test(scope),
+    requests:/requestsper|generaterequests/.test(scope),tokens:/tokensper|tokencount/.test(scope),
+    capacity:/capacity|overload|highdemand/.test(scope),
+    retrySeconds:retry?Number.parseFloat(retry):Number(retryAfter)||null
+  };
+}
+
+async function inspectQuota(env) {
+  const endpoint = new URL(env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta");
+  if(!env.GEMINI_API_KEY || endpoint.origin!=="https://generativelanguage.googleapis.com" ||
+    !/^\/v1(?:beta)?\/?$/.test(endpoint.pathname)) return;
+  const mode=env.INTAKE_CURVE_ENGINE||"native";
+  const primary=env.PARAMETRIC_DRAWING_MODEL||"gemini-4-neon";
+  const intake=env.GEMINI_VISION_MODEL||"gemini-3.6-flash";
+  report("drawing_route", { mode:["native","adaptive","png_trace","legacy"].includes(mode)?mode:"unknown" });
+  // Minimal text only. No access to the job database, no images, no retries.
+  const models=new Set(mode==="png_trace"?[intake]:[primary,intake]);
+  for(const model of models){
+    if(!/^gemini-[a-z0-9.-]{1,52}$/.test(model)||/image|tts|audio|video/.test(model)) continue;
+    try {
+      const url=endpoint.origin+endpoint.pathname.replace(/\/$/,"")+"/models/"+model+":generateContent";
+      const response=await fetch(url,{
+        method:"POST",redirect:"error",signal:AbortSignal.timeout(25000),
+        headers:{"x-goog-api-key":env.GEMINI_API_KEY,"Content-Type":"application/json"},
+        body:JSON.stringify({contents:[{role:"user",parts:[{text:"Reply OK"}]}],generationConfig:{maxOutputTokens:8}})
+      });
+      const payload=response.ok?null:await response.json().catch(()=>null);
+      report("quota_check",{model,...quotaSummary(response.status,payload,response.headers.get("retry-after"))});
+    } catch {report("quota_unavailable",{model});}
+  }
+}
+
 async function main() {
   const [mode, keyFile] = process.argv.slice(2);
   if (!["inspect", "rotate"].includes(mode)) throw new Error("Expected inspect or rotate.");
@@ -198,7 +250,7 @@ async function main() {
     drawingModel: env.THREE_VIEW_MODEL || "gemini-3.1-flash-image",
     services: before
   });
-  if (mode === "inspect") return;
+  if (mode === "inspect") return inspectQuota(env);
   if (!keyFile || !keyFile.startsWith("/tmp/crafton-gemini-"))
     throw new Error("Expected a private temporary key file.");
   const key = (await readFile(keyFile, "utf8")).trim();
