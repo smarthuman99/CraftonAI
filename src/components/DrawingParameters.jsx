@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { ChevronDown } from "lucide-react";
 import "./drawingParameters.css";
 
 function formatFormula(expr, parameters) {
@@ -96,6 +97,7 @@ export default function DrawingParameters({
       {!initialOpen && (
         <button type="button" className="client-project-tool" aria-expanded={open} onClick={() => setOpen(!open)}>
           {t("图纸尺寸", "Drawing dimensions")}
+          <ChevronDown size={18} aria-hidden="true" />
         </button>
       )}
       {open && (

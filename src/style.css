@@ -19563,7 +19563,6 @@ select:focus,
 
 /* Client Order Intake — progressive-disclosure workspace */
 .intake-next-workspace:lang(en),
-.intake-next-sheet:lang(en),
 .intake-evidence-drawer:lang(en) {
   --intake-display-style: italic;
 }
@@ -19685,17 +19684,6 @@ select:focus,
   overflow: hidden;
 }
 
-.intake-next-kicker {
-  display: block;
-  color: var(--intake-stone);
-  font-family: var(--font-mono);
-  font-size: 0.68rem;
-  font-weight: 600;
-  letter-spacing: 0.13em;
-  line-height: 1.5;
-  text-transform: uppercase;
-}
-
 .intake-next-hero-copy h2 {
   max-width: 920px;
   margin: 7px 0 8px;
@@ -19766,7 +19754,7 @@ select:focus,
     background 160ms ease;
 }
 
-:is(.intake-next-workspace, .intake-next-sheet) .intake-next-primary {
+.intake-next-workspace .intake-next-primary {
   font: 700 14px/1.4 var(--font-sans);
 }
 
@@ -20303,9 +20291,7 @@ select:focus,
   background: var(--intake-paper);
 }
 
-.intake-next-source-summary span,
-.intake-next-sheet-specs span,
-.intake-next-sheet-drawing-status span {
+.intake-next-source-summary span {
   color: var(--intake-stone);
   font-family: var(--font-mono);
   font-size: 0.58rem;
@@ -20503,233 +20489,6 @@ select:focus,
   line-height: 1.5;
 }
 
-.intake-next-sheet-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 2500;
-  display: flex;
-  justify-content: flex-end;
-  background: rgba(35, 34, 32, 0.34);
-  backdrop-filter: blur(3px);
-}
-
-.intake-next-sheet {
-  font-family: var(--font-sans);
-  width: min(560px, 100%);
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border-left: 1px solid var(--intake-line-strong);
-  background: var(--intake-paper);
-  box-shadow: -24px 0 70px rgba(35, 34, 32, 0.18);
-  animation: intake-next-sheet-in 220ms ease-out;
-}
-
-@keyframes intake-next-sheet-in {
-  from {
-    transform: translateX(36px);
-    opacity: 0;
-  }
-  to {
-    transform: translateX(0);
-    opacity: 1;
-  }
-}
-
-.intake-next-sheet > header {
-  min-height: 100px;
-  padding: 22px 24px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  border-bottom: 1px solid var(--intake-line);
-}
-
-.intake-next-sheet > header h2 {
-  margin: 5px 0 0;
-  font-family: var(--font-display);
-  font-size: clamp(1.55rem, 4vw, 2.35rem);
-  font-style: var(--intake-display-style, normal);
-  font-weight: 500;
-  letter-spacing: -0.035em;
-  line-height: 1.05;
-}
-
-.intake-next-sheet > header > button {
-  width: 42px;
-  height: 42px;
-  flex: 0 0 42px;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--intake-line);
-  border-radius: 50%;
-  background: transparent;
-  color: var(--intake-ink);
-  cursor: pointer;
-}
-
-.intake-next-sheet-body {
-  min-height: 0;
-  padding: 24px;
-  overflow-y: auto;
-}
-
-.intake-next-sheet-summary {
-  padding: 17px;
-  border: 1px solid var(--intake-line);
-  border-radius: 9px;
-  background: #f4ecde;
-}
-
-.intake-next-sheet-summary span {
-  font-weight: 750;
-}
-
-.intake-next-sheet-summary p {
-  margin: 7px 0 0;
-  color: var(--intake-body);
-  font-size: 0.78rem;
-  line-height: 1.55;
-}
-
-.intake-next-question-list {
-  margin: 18px 0 22px;
-  padding: 0;
-  display: grid;
-  gap: 9px;
-  list-style: none;
-  counter-reset: intake-question;
-}
-
-.intake-next-question-list li {
-  counter-increment: intake-question;
-  padding: 13px 14px 13px 46px;
-  position: relative;
-  border: 1px solid var(--intake-line);
-  border-radius: 8px;
-  background: white;
-  color: var(--intake-body);
-  font-size: 0.79rem;
-  line-height: 1.5;
-}
-
-.intake-next-question-list li::before {
-  content: counter(intake-question, decimal-leading-zero);
-  position: absolute;
-  top: 14px;
-  left: 14px;
-  color: var(--intake-walnut);
-  font-family: var(--font-mono);
-  font-size: 0.62rem;
-  font-weight: 700;
-}
-
-.intake-next-sheet-item-preview {
-  min-height: 230px;
-  display: grid;
-  place-items: center;
-  overflow: hidden;
-  border: 1px solid var(--intake-line);
-  border-radius: 10px;
-  background: #f1eadc;
-}
-
-.intake-next-sheet-item-preview > a {
-  width: 100%;
-  height: 100%;
-}
-
-.intake-next-sheet-item-preview img {
-  width: 100%;
-  height: 100%;
-  max-height: 380px;
-  display: block;
-  object-fit: contain;
-}
-
-.intake-next-sheet-item-preview > span {
-  display: grid;
-  place-items: center;
-  gap: 8px;
-  color: var(--intake-stone);
-  font-size: 0.75rem;
-}
-
-.intake-next-sheet-specs {
-  margin-top: 14px;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1px;
-  overflow: hidden;
-  border: 1px solid var(--intake-line);
-  border-radius: 9px;
-  background: var(--intake-line);
-}
-
-.intake-next-sheet-specs > div {
-  min-height: 82px;
-  padding: 14px;
-  display: grid;
-  align-content: center;
-  gap: 7px;
-  background: white;
-}
-
-.intake-next-sheet-specs strong {
-  font-size: 0.77rem;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-}
-
-.intake-next-sheet-questions,
-.intake-next-sheet-drawing-status {
-  margin-top: 16px;
-  padding: 18px;
-  border: 1px solid var(--intake-line);
-  border-radius: 9px;
-  background: #f4ecde;
-}
-
-.intake-next-sheet-questions h3 {
-  margin: 5px 0 0;
-  font-family: var(--font-display);
-  font-style: var(--intake-display-style, normal);
-  font-size: 1.25rem;
-  font-weight: 550;
-}
-
-.intake-next-sheet-questions .intake-next-question-list {
-  margin-block: 14px;
-}
-
-.intake-next-sheet-drawing-status {
-  display: grid;
-  gap: 14px;
-  background: transparent;
-}
-
-.intake-next-sheet-drawing-status > div {
-  display: grid;
-  gap: 5px;
-}
-
-.intake-next-sheet-drawing-status strong {
-  font-size: 0.82rem;
-}
-
-.intake-next-sheet-drawing-status .btn-premium {
-  width: 100%;
-  justify-content: center;
-}
-
-.intake-next-sheet-drawing-status > small {
-  color: var(--intake-body);
-  font-size: 0.72rem;
-  line-height: 1.45;
-}
-
 .intake-next-workspace button:focus-visible,
 .intake-next-workspace summary:focus-visible,
 .intake-next-workspace textarea:focus-visible,
@@ -20901,8 +20660,7 @@ select:focus,
     padding-inline: 16px;
   }
 
-  .intake-next-source-summary,
-  .intake-next-sheet-specs {
+  .intake-next-source-summary {
     grid-template-columns: 1fr;
   }
 
@@ -20910,15 +20668,9 @@ select:focus,
     align-items: stretch;
     flex-direction: column;
   }
-
-  .intake-next-sheet > header,
-  .intake-next-sheet-body {
-    padding-inline: 18px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .intake-next-sheet,
   .intake-next-primary,
   .intake-next-disclosures > button i {
     animation: none;

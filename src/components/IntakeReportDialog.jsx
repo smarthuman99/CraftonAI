@@ -5,6 +5,7 @@ import "./intakeEvidenceReview.css";
 
 export default function IntakeReportDialog({
   title,
+  className = "",
   statusText,
   readOnly = true,
   lang,
@@ -30,7 +31,7 @@ export default function IntakeReportDialog({
   return createPortal(
     <dialog
       ref={dialogRef}
-      className="intake-evidence-drawer"
+      className={`intake-evidence-drawer ${className}`.trim()}
       lang={lang === "Cn" ? "zh-CN" : "en"}
       aria-labelledby={titleId}
       onCancel={(event) => {

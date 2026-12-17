@@ -24,6 +24,7 @@ import { SetFurnitureCatalog, SetFurnitureShowcase } from "./components/SetFurni
 import { readPortalWorkspace } from "./portalWorkspace.mjs";
 import PortalImage, { PortalImageProvider } from "./components/PortalImage.jsx";
 import IntakeSourceFilename from "./components/IntakeSourceFilename.jsx";
+import IntakeItemDialog from "./components/IntakeItemDialog.jsx";
 import SpreadsheetRowReview from "./components/SpreadsheetRowReview.jsx";
 import { deferredWorkspace } from "./components/DeferredWorkspace.jsx";
 import {
@@ -48,7 +49,12 @@ import {
 import { intakeNextStep, intakeBomSpec, bomSpecColumns, bomSignature } from "./intakeNextStep.mjs";
 import IntakeReplyReview from "./components/IntakeReplyReview";
 import { factoryInstructions, pendingRequirements } from "../shared/intakeSpecialRequirements.mjs";
-import { customerItemRef, intakeFurnitureName, mentionsCustomerRef } from "./intakeItemIdentity.mjs";
+import {
+  customerItemRef,
+  intakeDimensionLines,
+  intakeFurnitureName,
+  mentionsCustomerRef
+} from "./intakeItemIdentity.mjs";
 import {
   readCustomerDelivery,
   customerDeliveryLabel,
@@ -62,7 +68,7 @@ const ClientFfeIntake = deferredWorkspace(() => import("./components/ClientFfeIn
 import CraftonHomepage from "./components/CraftonHomepage";
 import SiteNavigation from "./components/SiteNavigation";
 const SupplierProductionPortal = deferredWorkspace(() => import("./components/SupplierProductionPortal"));
-import { AdminLocalized, adminText, createAdminPortal } from "./adminI18n";
+import { AdminLocalized, adminText } from "./adminI18n";
 import { deriveProjectLifecycle, mergeProjectJobSources } from "./projectLifecycle.js";
 import { normalizeProjectItemsForLoading } from "./loadingAiProjectItems.js";
 import {
@@ -1141,6 +1147,7 @@ function App() {
   const [intakeBomDraftMessage, setIntakeBomDraftMessage] = useState("");
   const [intakeItemFilter, setIntakeItemFilter] = useState("all");
   const [intakeDetailKey, setIntakeDetailKey] = useState("");
+  const intakeDetailTriggerRef = useRef(null);
   const rfqDraftSavingRef = useRef(false);
   const bomSavingRef = useRef(false);
   const approvalSavingRef = useRef(false);
@@ -7973,7 +7980,8 @@ function App() {
           : mainQuestionSource);
       if (!source) return;
       replyReviewTriggerRef.current =
-        (!itemRecord && event?.currentTarget) || document.getElementById("intake-review-trigger");
+        (itemRecord ? intakeDetailTriggerRef.current : event?.currentTarget) ||
+        document.getElementById("intake-review-trigger");
       setQuestionItem(itemRecord?.item?.id || "");
       setIntakeDetailKey("");
       setReplyReviewJobId(source.job.id);
@@ -8349,9 +8357,16 @@ function App() {
         ) || fallback
       );
     };
-    const itemDisplayName = (item, index) => intakeFurnitureName(item, index, lang);
-    const itemDisplayMaterial = (item) =>
-      displayItemField(item.materialCn || item.material_cn, item.materialEn || item.material_en, "Material to confirm");
+    const itemSummary = ({ item, index, drawing }) => ({
+      name: intakeFurnitureName(item, index, lang),
+      quantity: item.qtyDisplay || item.qty || item.quantity || "—",
+      dimensions: intakeDimensionLines(
+        item.dimensionsText || item.dimensions_text || formatDimensionPayload(item.dimensions || {}),
+        lang
+      ),
+      material: displayItemField(item.materialCn || item.material_cn, item.materialEn || item.material_en),
+      drawingLabel: drawingStatusLabel(drawing)
+    });
     const questionSources = projectJobs.map((job) => {
       const orderDraft = normalizeReviewJob(job);
       const projectGaps =
@@ -8872,15 +8887,9 @@ function App() {
                         <span>{label("详情", "Details")}</span>
                       </div>
                       {filteredIntakeItems.map((record) => {
-                        const { item, index, model, drawing, drawingUrl, actionCount } = record;
+                        const { item, index, model, drawingUrl, actionCount } = record;
                         const itemImageUrl = item.imageUrl || item.image_url || "";
-                        const itemName = itemDisplayName(item, index);
-                        const material = itemDisplayMaterial(item);
-                        const dimensions =
-                          item.dimensionsText ||
-                          item.dimensions_text ||
-                          formatDimensionPayload(item.dimensions || {}) ||
-                          "Dimensions pending";
+                        const { name: itemName, quantity, material, dimensions, drawingLabel } = itemSummary(record);
                         return (
                           <article
                             className={`intake-next-item-row ${actionCount ? "needs-action" : ""}`}
@@ -8917,11 +8926,11 @@ function App() {
                               </div>
                             </div>
                             <div className="intake-next-item-qty" data-label="Qty">
-                              {item.qtyDisplay || item.qty || item.quantity || "—"}
+                              {quantity}
                             </div>
                             <div className="intake-next-item-spec" data-label="Specification">
-                              <strong>{material}</strong>
-                              <small>{dimensions}</small>
+                              <strong>{material || label("材质待确认", "Material to confirm")}</strong>
+                              <small>{dimensions.join(" · ") || label("尺寸待确认", "Dimensions pending")}</small>
                             </div>
                             <div className="intake-next-item-drawing" data-label="Drawing">
                               {drawingUrl ? (
@@ -8942,13 +8951,17 @@ function App() {
                                   <i className="fa-regular fa-image" aria-hidden="true"></i>
                                 </span>
                               )}
-                              <small>{drawingStatusLabel(drawing)}</small>
+                              <small>{drawingLabel}</small>
                             </div>
                             <div className="intake-next-item-decision" data-label={label("详情", "Details")}>
                               <button
                                 type="button"
                                 className={actionCount ? "action" : "review"}
-                                onClick={() => setIntakeDetailKey(record.key)}
+                                aria-haspopup="dialog"
+                                onClick={(event) => {
+                                  intakeDetailTriggerRef.current = event.currentTarget;
+                                  setIntakeDetailKey(record.key);
+                                }}
                               >
                                 {label("查看单品", "View item")}
                                 <i className="fa-solid fa-chevron-right" aria-hidden="true"></i>
@@ -9173,163 +9186,41 @@ function App() {
             </div>
           </section>
 
-          {selectedIntakeItem &&
-            createAdminPortal(
-              <div
-                className="intake-next-sheet-backdrop"
-                role="presentation"
-                onMouseDown={(event) => {
-                  if (event.target === event.currentTarget) setIntakeDetailKey("");
-                }}
-              >
-                <aside
-                  className="intake-next-sheet"
-                  lang={lang === "Cn" ? "zh-CN" : "en"}
-                  role="dialog"
-                  aria-modal="true"
-                  aria-labelledby="intake-next-sheet-title"
-                >
-                  <header>
-                    <div>
-                      <span className="intake-next-kicker">Line item detail</span>
-                      <h2 id="intake-next-sheet-title">
-                        {itemDisplayName(selectedIntakeItem.item, selectedIntakeItem.index)}
-                      </h2>
-                    </div>
-                    <button type="button" onClick={() => setIntakeDetailKey("")} aria-label="Close detail panel">
-                      <i className="fa-solid fa-xmark" aria-hidden="true"></i>
-                    </button>
-                  </header>
-
-                  {selectedIntakeItem && (
-                    <div className="intake-next-sheet-body">
-                      <div className="intake-next-sheet-item-preview">
-                        {selectedIntakeItem.drawingUrl ? (
-                          <a href={selectedIntakeItem.drawingUrl} target="_blank" rel="noreferrer">
-                            <img src={selectedIntakeItem.drawingUrl} alt="Open item drawing" />
-                          </a>
-                        ) : selectedIntakeItem.item.imageUrl || selectedIntakeItem.item.image_url ? (
-                          <img src={selectedIntakeItem.item.imageUrl || selectedIntakeItem.item.image_url} alt="" />
-                        ) : (
-                          <span>
-                            <i className="fa-regular fa-image" aria-hidden="true"></i> Drawing pending
-                          </span>
-                        )}
-                      </div>
-                      <div className="intake-next-sheet-specs">
-                        <div>
-                          <span>{label("客户型号", "Client model")}</span>
-                          <strong>
-                            {selectedIntakeItem.model ? (
-                              <bdi translate="no">{selectedIntakeItem.model}</bdi>
-                            ) : (
-                              label("未提供", "Not provided")
-                            )}
-                          </strong>
-                        </div>
-                        {selectedIntakeItem.item.sku && (
-                          <div>
-                            <span>Crafton SKU</span>
-                            <strong>
-                              <bdi translate="no">{selectedIntakeItem.item.sku}</bdi>
-                            </strong>
-                          </div>
-                        )}
-                        <div>
-                          <span>Quantity</span>
-                          <strong>
-                            {selectedIntakeItem.item.qtyDisplay ||
-                              selectedIntakeItem.item.qty ||
-                              selectedIntakeItem.item.quantity ||
-                              "—"}
-                          </strong>
-                        </div>
-                        <div>
-                          <span>Dimensions</span>
-                          <strong>
-                            {selectedIntakeItem.item.dimensionsText ||
-                              selectedIntakeItem.item.dimensions_text ||
-                              "Pending"}
-                          </strong>
-                        </div>
-                        <div>
-                          <span>Material</span>
-                          <strong>{itemDisplayMaterial(selectedIntakeItem.item)}</strong>
-                        </div>
-                        <div>
-                          <span>Finish / colour</span>
-                          <strong>
-                            {[
-                              displayItemField(
-                                selectedIntakeItem.item.finishCn,
-                                selectedIntakeItem.item.finishEn,
-                                selectedIntakeItem.item.finish
-                              ),
-                              displayItemField(
-                                selectedIntakeItem.item.colorCn,
-                                selectedIntakeItem.item.colorEn,
-                                selectedIntakeItem.item.color
-                              )
-                            ]
-                              .filter(Boolean)
-                              .join(" / ") || "Pending"}
-                          </strong>
-                        </div>
-                      </div>
-
-                      {selectedIntakeItem.questions.length > 0 && (
-                        <button
-                          type="button"
-                          className="intake-next-primary"
-                          onClick={(event) => openReplyReview(event, selectedIntakeItem)}
-                        >
-                          {lang === "Cn" ? "在订单问题中查看" : "View in order questions"}
-                        </button>
-                      )}
-
-                      {projectJobs
-                        .filter(
-                          (source) =>
-                            selectedIntakeItem.item.sourceJobIds?.includes(source.id) || projectJobs.length === 1
-                        )
-                        .map((source) => {
-                          const idx = normalizeReviewJob(source).items.findIndex(
-                            (i) => i.id === selectedIntakeItem.item.id
-                          );
-                          const raw = safeJsonObject(source.result_json, {}).items?.[idx];
-                          return !raw ||
-                            !normalizeTechnicalDrawing(raw).editableDimensions ||
-                            !source.project_id ? null : (
-                            <DrawingParameters
-                              key={source.id + ":" + idx}
-                              lang={lang}
-                              projectId={source.project_id}
-                              jobId={source.id}
-                              itemIndex={idx}
-                              itemId={selectedIntakeItem.item.id}
-                              onCommand={handleClientProjectCommand}
-                            />
-                          );
-                        })}
-                      <section className="intake-next-sheet-drawing-status">
-                        <div>
-                          <span>{label("图纸状态", "Drawing status")}</span>
-                          <strong>{drawingStatusLabel(selectedIntakeItem.drawing)}</strong>
-                        </div>
-                        {selectedIntakeItem.drawingUrl && isAiConceptDrawing(selectedIntakeItem.drawing) && (
-                          <small>
-                            Review the dimensions, quantity and specification above. Supplier CAD becomes the
-                            manufacturing drawing after supplier appointment and technical approval.
-                          </small>
-                        )}
-                      </section>
-                    </div>
-                  )}
-                </aside>
-              </div>,
-              document.body,
-              lang
-            )}
+          {selectedIntakeItem && (
+            <IntakeItemDialog
+              key={selectedIntakeItem.key}
+              lang={lang}
+              record={selectedIntakeItem}
+              summary={itemSummary(selectedIntakeItem)}
+              concept={
+                isAiConceptDrawing(selectedIntakeItem.drawing) && !isManufacturingDrawing(selectedIntakeItem.drawing)
+              }
+              displayField={displayItemField}
+              triggerRef={intakeDetailTriggerRef}
+              onClose={() => setIntakeDetailKey("")}
+              onQuestions={mainQuestionSource ? (event) => openReplyReview(event, selectedIntakeItem) : null}
+            >
+              {projectJobs
+                .filter(
+                  (source) => selectedIntakeItem.item.sourceJobIds?.includes(source.id) || projectJobs.length === 1
+                )
+                .map((source) => {
+                  const idx = normalizeReviewJob(source).items.findIndex((i) => i.id === selectedIntakeItem.item.id);
+                  const raw = safeJsonObject(source.result_json, {}).items?.[idx];
+                  return !raw || !normalizeTechnicalDrawing(raw).editableDimensions || !source.project_id ? null : (
+                    <DrawingParameters
+                      key={source.id + ":" + idx}
+                      lang={lang}
+                      projectId={source.project_id}
+                      jobId={source.id}
+                      itemIndex={idx}
+                      itemId={selectedIntakeItem.item.id}
+                      onCommand={handleClientProjectCommand}
+                    />
+                  );
+                })}
+            </IntakeItemDialog>
+          )}
         </div>
       );
     }

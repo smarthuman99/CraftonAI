@@ -1,9 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { customerItemRef, intakeFurnitureName, questionItemIndex } from "./intakeItemIdentity.mjs";
+import {
+  customerItemRef,
+  intakeDimensionLines,
+  intakeFurnitureName,
+  questionItemIndex
+} from "./intakeItemIdentity.mjs";
 
 const stool = { id: "DRAFT-ITEM-9", item_ref: "DH-08", sku: "CRF-STOOL", item_type_cn: "凳子", item_type_en: "Stool" };
 const seat = { ...stool, id: "DRAFT-ITEM-6", item_ref: "DH-06A", sku: "CRF-SEAT" };
+
+test("separates sectional sizes for display without changing the measurements or guessing units", () => {
+  const size = "4499 × 942 × 762 2 sections 2249.5 × 942 × 762";
+  assert.deepEqual(intakeDimensionLines(size, "Cn"), ["4499 × 942 × 762", "2 段 · 2249.5 × 942 × 762"]);
+  assert.deepEqual(intakeDimensionLines(size, "En"), ["4499 × 942 × 762", "2 sections · 2249.5 × 942 × 762"]);
+  assert.deepEqual(intakeDimensionLines("2000 mm 2 段 1000 mm", "En"), ["2000 mm", "2 sections · 1000 mm"]);
+  assert.deepEqual(intakeDimensionLines("W 610 × D 570 × H 640 mm", "Cn"), ["W 610 × D 570 × H 640 mm"]);
+  assert.deepEqual(intakeDimensionLines("2 sections to confirm", "Cn"), ["2 sections to confirm"]);
+  assert.deepEqual(intakeDimensionLines(null, "Cn"), [""]);
+});
 
 test("shows the printed FF&E model verbatim, including on older rows, and keeps internal identifiers separate", () => {
   assert.equal(customerItemRef({ ...stool, source_item_code: " dh-008A " }), "dh-008A");

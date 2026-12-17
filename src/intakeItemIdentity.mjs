@@ -11,6 +11,16 @@ export function intakeFurnitureName(item, index, lang) {
   );
 }
 
+// Keep measurements verbatim. A sectional piece may list the overall and per-section sizes together.
+export function intakeDimensionLines(value, lang) {
+  const text = String(value ?? "").trim();
+  const match = text.match(/^(.+?\d(?:\s*(?:mm|cm|m|in))?)\s+(\d+)\s*(?:sections?|段)\s+(\d.+)$/i);
+  if (!match) return [text];
+  const [, overall, count, size] = match;
+  const units = lang === "Cn" ? "段" : count === "1" ? "section" : "sections";
+  return [overall, `${count} ${units} · ${size}`];
+}
+
 // Old questions may have only the printed code in the question text. Match complete model
 // numbers (DH08 and DH-08), never just an overlapping prefix or a standalone measurement.
 export function mentionsCustomerRef(question, ref) {
