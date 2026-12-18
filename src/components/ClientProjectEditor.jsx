@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ImagePlus } from "lucide-react";
-import { itemFields, protectedItem } from "../../shared/clientProjectEditing.mjs";
+import { Download, ImagePlus, Info, X } from "lucide-react";
+import { drawingSpecification, itemFields } from "../../shared/clientProjectEditing.mjs";
 import { customerServiceError } from "../customerServiceCopy.js";
-import DrawingParameters from "./DrawingParameters.jsx";
+import FurnitureDrawing from "./FurnitureDrawing.jsx";
 import "./clientProjectEditor.css";
+import "./furnitureEditor.css";
 
 const copy = (lang, cn, en) => (lang === "Cn" ? cn : en);
 const fields = [
@@ -17,13 +18,14 @@ const fields = [
   ["notes", "备注", "Notes"]
 ];
 
-function ItemFields({ lang, value, onChange, disabled = false, adding = false }) {
+function ItemFields({ lang, value, onChange, disabled = false, adding = false, drawingChanged = false }) {
   return (
     <div className="client-edit-fields">
       {(adding ? fields.slice(0, 4) : fields).map(([key, cn, en]) => (
-        <label key={key}>
+        <label key={key} className={`client-field-${key}`}>
           <span>
             {copy(lang, cn, en)}
+            {drawingChanged && key === "dimensions" && <small>{copy(lang, "随图纸更新", "From drawing")}</small>}
             {adding
               ? key === "material" && <small>{copy(lang, "选填", "Optional")}</small>
               : ["name", "quantity"].includes(key)
@@ -41,6 +43,7 @@ function ItemFields({ lang, value, onChange, disabled = false, adding = false })
             <input
               value={value[key] ?? ""}
               disabled={disabled}
+              readOnly={drawingChanged && key === "dimensions"}
               required={["name", "quantity"].includes(key) || (adding && key === "dimensions")}
               type={key === "quantity" ? "number" : "text"}
               min={key === "quantity" ? 1 : undefined}
@@ -60,6 +63,39 @@ function ItemFields({ lang, value, onChange, disabled = false, adding = false })
             />
           )}
         </label>
+      ))}
+    </div>
+  );
+}
+
+function DrawingResources({ data, t }) {
+  const downloads = [
+    [data.stepUrl, t("参考模型 STEP", "Concept STEP")],
+    [data.dxfUrl, t("三视图轮廓 DXF", "Projection DXF")],
+    [data.svgUrl, t("尺寸图 SVG", "Dimensioned SVG")],
+    [data.sourcePngUrl, t("原始线稿 PNG", "Original linework PNG")],
+    [data.nativeSvgUrl, t("原生线稿 SVG", "Original SVG")]
+  ].filter(([url]) => url);
+  if (!downloads.length && !data.limitations?.length) return null;
+  return (
+    <div className="furniture-resources">
+      {!!data.limitations?.length && (
+        <details>
+          <summary>
+            {t("图纸说明", "Drawing notes")} ({data.limitations.length})
+          </summary>
+          <ul>
+            {data.limitations.map((note, i) => (
+              <li key={i}>{note}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {downloads.map(([url, name]) => (
+        <a key={name} href={url} download>
+          <Download size={14} aria-hidden="true" />
+          {name}
+        </a>
       ))}
     </div>
   );
@@ -107,15 +143,18 @@ export function ChangeRequestList({ lang, jobs = [] }) {
                     .join(" · ") || copy(lang, "生成可编辑三视图", "Generate editable views")}
                 </p>
               )}
-              {request.kind === "item" && (
+              {(request.kind === "item" || request.includes_item) && (
                 <dl className="client-change-diff">
                   {fields
-                    .filter(([key]) => itemFields(request.before)[key] !== itemFields(request.proposed)[key])
+                    .filter(
+                      ([key]) =>
+                        (request.before_fields || itemFields(request.before))[key] !== itemFields(request.proposed)[key]
+                    )
                     .map(([key, cn, en]) => (
                       <div key={key}>
                         <dt>{copy(lang, cn, en)}</dt>
                         <dd>
-                          <del>{itemFields(request.before)[key] || "—"}</del>
+                          <del>{(request.before_fields || itemFields(request.before))[key] || "—"}</del>
                           <span> → </span>
                           {itemFields(request.proposed)[key] || "—"}
                         </dd>
@@ -345,6 +384,8 @@ function ImportPreview({ lang, job, version, requiresReview, busy, onConfirm, on
 
 export default function ClientProjectEditor({ lang, project, target, onCommand, onUpload, onClose, onSaved }) {
   const adding = target.mode === "add";
+  const editing = target.mode === "item";
+  const { jobId, itemIndex, itemId } = target;
   const [workspace, setWorkspace] = useState(null),
     [error, setError] = useState(""),
     [notice, setNotice] = useState("");
@@ -357,10 +398,25 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
     [referenceId, setReferenceId] = useState("");
   const [referencePreview, setReferencePreview] = useState("");
   const [uploads, setUploads] = useState([]),
-    [dirty, setDirty] = useState(false),
+    [formDirty, setDirty] = useState(false),
     [discard, setDiscard] = useState(false);
+  const [parameters, setParameters] = useState({});
+  const changes = Object.fromEntries(
+    (workspace?.parameters || [])
+      .filter((p) => parameters[p.key] !== undefined && Number(parameters[p.key]) !== p.value)
+      .map((p) => [p.key, Number(parameters[p.key])])
+  );
+  const drawingChanged = Object.keys(changes).length > 0;
+  const specification = drawingChanged && drawingSpecification(workspace, changes);
+  const itemChanged =
+    editing && Boolean(reference || (draft && fields.some(([key]) => draft[key] !== workspace.fields[key])));
+  const dirty = editing ? itemChanged || drawingChanged : formDirty;
+  const newSource = editing && Boolean(reference || (draft && draft.dimensions !== workspace.fields.dimensions));
+  const pending = editing && ["queued", "generating", "waiting_for_quota"].includes(workspace?.status);
   const [selectedImport, setSelectedImport] = useState("");
   const dialogRef = useRef(null),
+    loadId = useRef(0),
+    originalFields = useRef(null),
     busyRef = useRef(false),
     dirtyRef = useRef(false),
     commandRef = useRef(onCommand);
@@ -370,33 +426,53 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
   const t = (cn, en) => copy(lang, cn, en);
   const load = useCallback(
     async (reset = false) => {
+      const id = ++loadId.current;
       try {
         const data = await commandRef.current({
-          operation: adding ? "prepare_add" : "read",
+          operation: adding ? "prepare_add" : editing ? "read_item" : "read",
+          ...(editing && { jobId, itemIndex, itemId }),
           projectId: project.projectId
         });
+        if (id !== loadId.current) return;
+        if (editing && !reset && fields.some(([key]) => data.fields?.[key] !== originalFields.current?.[key])) {
+          throw new Error(
+            copy(lang, "家具资料已更新，请重新读取后再编辑。", "Item details changed. Reload before editing.")
+          );
+        }
         setWorkspace(data);
         if (reset) {
           setSelectedImport("");
           setName(data.project.name);
           setNotes(data.project.client_details?.notes || "");
-          const item = data.jobs?.find((job) => job.id === target.jobId)?.result_json?.items?.[target.itemIndex];
-          setDraft(adding ? { name: "", quantity: "1", dimensions: "", material: "" } : item ? itemFields(item) : null);
+          originalFields.current = data.fields;
+          setDraft(adding ? { name: "", quantity: "1", dimensions: "", material: "" } : data.fields || null);
+          setParameters({});
           setDirty(false);
         }
         setError("");
       } catch (err) {
-        setError(customerServiceError(err.message, lang));
+        if (id === loadId.current) setError(customerServiceError(err.message, lang));
       } finally {
-        setLoading(false);
+        if (id === loadId.current) setLoading(false);
       }
     },
-    [adding, lang, project.projectId, target.jobId, target.itemIndex]
+    [adding, editing, lang, project.projectId, jobId, itemIndex, itemId]
   );
 
   useEffect(() => {
     load(true);
+    return () => {
+      loadId.current++;
+    };
   }, [load]);
+  useEffect(() => {
+    if (!pending || busy || loading || error || workspace.isDemo) return;
+    const timer = setTimeout(() => load(), 4000);
+    return () => clearTimeout(timer);
+  }, [pending, busy, loading, error, workspace, load]);
+  useEffect(() => {
+    if (editing && (error || discard)) dialogRef.current?.querySelector(".client-edit-body")?.scrollTo(0, 0);
+  }, [editing, error, discard]);
   useEffect(() => {
     if (!reference) return undefined;
     const url = URL.createObjectURL(reference);
@@ -460,6 +536,7 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
   }, []); // Keep focus/scroll anchored to the opener throughout this editing session.
 
   const run = async (body, close = false) => {
+    loadId.current++;
     setBusy(true);
     setError("");
     setNotice("");
@@ -484,7 +561,11 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
               "变更申请已提交。现行规格保持有效，Crafton 会审核价格及交付影响。",
               "Change request submitted. The current specification remains in effect while Crafton reviews pricing and delivery."
             )
-          : t("项目资料已保存。", "Project details saved.");
+          : body.operation === "queue_vector_drawing"
+            ? t("图纸已加入生成队列。", "Drawing queued.")
+            : drawingChanged
+              ? t("修改已保存，三视图正在重新生成。", "Changes saved. The drawing is being updated.")
+              : t("项目资料已保存。", "Project details saved.");
       setDirty(false);
       onSaved(message, result);
       if (close) onClose();
@@ -500,6 +581,7 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
   };
   const saveItem = async (event) => {
     event.preventDefault();
+    if (busy || readOnly || (editing && (!dirty || discard))) return;
     setBusy(true);
     setError("");
     try {
@@ -517,10 +599,18 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
       }
       await run(
         {
-          operation: adding ? "add_item" : "edit_item",
-          jobId: target.jobId,
-          itemIndex: target.itemIndex,
-          fields: draft,
+          operation: adding
+            ? "add_item"
+            : drawingChanged
+              ? itemChanged
+                ? "edit_item_drawing"
+                : "edit_drawing"
+              : "edit_item",
+          jobId,
+          itemIndex,
+          itemId,
+          ...(drawingChanged && { changes }),
+          ...((adding || itemChanged) && { fields: draft }),
           referenceFileId: fileId || undefined
         },
         true
@@ -559,27 +649,25 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
       setBusy(false);
     }
   };
-  const rawItem = workspace?.jobs?.find((job) => job.id === target.jobId)?.result_json?.items?.[target.itemIndex];
-  const requiresReview = workspace?.requiresReview || protectedItem(rawItem);
+  const requiresReview = workspace?.requiresReview;
   const readOnly = workspace?.project.lifecycle_status && workspace.project.lifecycle_status !== "active";
   const importJob = workspace?.imports?.find((job) => job.id === selectedImport);
   const title = adding
     ? t("添加家具", "Add furniture")
     : target.mode === "project"
       ? t("编辑项目", "Edit project")
-      : target.mode === "item"
+      : editing
         ? t("编辑家具", "Edit item")
-        : target.mode === "dimensions"
-          ? t("图纸尺寸", "Drawing dimensions")
-          : target.mode === "requests"
-            ? t("变更申请", "Change requests")
-            : t("添加 FF&E 文件", "Add FF&E files");
+        : target.mode === "requests"
+          ? t("变更申请", "Change requests")
+          : t("添加 FF&E 文件", "Add FF&E files");
   return createPortal(
     <div
-      className={`client-edit-overlay ${target.mode === "project" || adding ? "is-modal" : ""} ${adding ? "client-add-furniture" : ""}`}
+      className={`client-edit-overlay ${target.mode === "project" || adding || editing ? "is-modal" : ""} ${adding ? "client-add-furniture" : editing ? "furniture-editor" : ""}`}
     >
       <section
         ref={dialogRef}
+        lang={lang === "Cn" ? "zh" : "en"}
         tabIndex={-1}
         className="client-edit-dialog"
         role="dialog"
@@ -589,8 +677,12 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
       >
         <header>
           <div>
-            <small>{project.projectName}</small>
+            <small>
+              {project.projectName}
+              {editing && ` · ${target.sku}`}
+            </small>
             <h2 id="client-edit-title">{title}</h2>
+            {editing && <strong title={target.itemName}>{target.itemName}</strong>}
           </div>
           <button
             type="button"
@@ -598,7 +690,7 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
             disabled={busy}
             onClick={() => (dirty ? setDiscard(true) : onClose())}
           >
-            ×
+            {editing ? <X size={20} aria-hidden="true" /> : "×"}
           </button>
         </header>
         <div className="client-edit-body">
@@ -617,7 +709,20 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
             <div className="client-edit-error" role="alert">
               <p>{error}</p>
               {(!adding || !workspace) && (
-                <button type="button" disabled={busy} onClick={() => load(true)}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    if (editing) {
+                      setReference(null);
+                      setReferenceId("");
+                      setReferencePreview("");
+                      setDiscard(false);
+                      setLoading(true);
+                    }
+                    load(true);
+                  }}
+                >
                   {dirty
                     ? t("放弃修改并重新读取", "Discard edits and reload")
                     : t("重新读取最新资料", "Reload latest details")}
@@ -771,86 +876,98 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
                     </footer>
                   </form>
                 )}
-                {target.mode === "dimensions" && rawItem && (
-                  <DrawingParameters
-                    lang={lang}
-                    projectId={project.projectId}
-                    jobId={target.jobId}
-                    itemIndex={target.itemIndex}
-                    itemId={rawItem.id || `DRAFT-ITEM-${target.itemIndex + 1}`}
-                    onCommand={onCommand}
-                    initialOpen
-                  />
-                )}
-                {target.mode === "item" &&
+                {editing &&
                   (draft ? (
-                    <form onSubmit={saveItem}>
-                      <p className="client-edit-note">
-                        {requiresReview
-                          ? t(
-                              "此项目已进入确认流程。修改会作为变更申请提交，审核完成前现行规格保持有效。",
-                              "This project is already in the confirmation workflow. Changes will be submitted for review; the current specification remains in effect."
-                            )
-                          : t(
-                              "保存后将更新项目草稿。涉及外观或尺寸的修改会重新准备参考图。",
-                              "Saving updates the project draft. Reference drawings will be prepared again when appearance or dimensions change."
-                            )}
-                      </p>
-                      <ItemFields
-                        lang={lang}
-                        value={draft}
-                        disabled={busy || readOnly}
-                        onChange={(value) => {
-                          setDraft(value);
-                          setDirty(true);
+                    <form id="furniture-item-form" className="furniture-form" onSubmit={saveItem}>
+                      <FurnitureDrawing
+                        data={workspace}
+                        target={target}
+                        t={t}
+                        fields={parameters}
+                        setFields={setParameters}
+                        changed={drawingChanged}
+                        pending={pending}
+                        disabled={busy || readOnly || discard}
+                        newSource={newSource}
+                        onReload={() => {
+                          setParameters({});
+                          setNotice("");
+                          load();
                         }}
+                        onQueue={() => run({ operation: "queue_vector_drawing", jobId, itemIndex, itemId })}
                       />
-                      {(referencePreview || target.imageUrl) && (
-                        <img
-                          className="client-edit-reference-preview"
-                          src={referencePreview || target.imageUrl}
-                          alt={t("家具参考照片", "Furniture reference photo")}
-                        />
-                      )}
-                      <label>
-                        <span>{t("参考照片（可选）", "Reference photo (optional)")}</span>
-                        <input
-                          type="file"
-                          accept="image/jpeg,image/png,image/webp"
-                          disabled={busy || readOnly}
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            if (!file) return;
-                            if (!/\.(jpe?g|png|webp)$/i.test(file.name) || file.size > 12 * 1024 * 1024) {
-                              setError(
-                                t(
-                                  "请选择不超过 12MB 的 JPG、PNG 或 WebP 图片。",
-                                  "Choose a JPG, PNG or WebP image up to 12MB."
-                                )
-                              );
-                              return;
+                      <section className="furniture-details">
+                        <div className="furniture-heading">
+                          <h3>{t("家具资料", "Furniture details")}</h3>
+                          <DrawingResources data={workspace} t={t} />
+                        </div>
+                        <div className="furniture-details-grid">
+                          <div className="furniture-reference">
+                            <label className="client-furniture-photo">
+                              {referencePreview || target.imageUrl ? (
+                                <img
+                                  src={referencePreview || target.imageUrl}
+                                  alt={t("家具参考照片", "Furniture reference photo")}
+                                />
+                              ) : (
+                                <ImagePlus size={24} aria-hidden="true" />
+                              )}
+                              <span>{t("更换参考照片", "Change photo")}</span>
+                              <input
+                                type="file"
+                                accept="image/jpeg,image/png,image/webp"
+                                disabled={busy || readOnly || drawingChanged}
+                                aria-label={t("参考照片（可选）", "Reference photo (optional)")}
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  if (!file) return;
+                                  e.target.value = "";
+                                  if (
+                                    !/\.(jpe?g|png|webp)$/i.test(file.name) ||
+                                    !file.size ||
+                                    file.size > 12 * 1024 * 1024
+                                  ) {
+                                    setError(
+                                      t(
+                                        "请选择不超过 12 MB 的 JPG、PNG 或 WebP 图片。",
+                                        "Choose a JPG, PNG or WebP image up to 12 MB."
+                                      )
+                                    );
+                                    return;
+                                  }
+                                  setError("");
+                                  setReference(file);
+                                  setReferenceId("");
+                                }}
+                              />
+                            </label>
+                            {reference ? (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setReference(null);
+                                  setReferenceId("");
+                                  setReferencePreview("");
+                                }}
+                              >
+                                {t("撤销更换", "Undo photo")}
+                              </button>
+                            ) : (
+                              <small>{t("JPG、PNG、WebP · 最大 12 MB", "JPG, PNG, WebP · 12 MB max")}</small>
+                            )}
+                          </div>
+                          <ItemFields
+                            lang={lang}
+                            value={specification ? { ...draft, dimensions: specification.dimensionsText } : draft}
+                            drawingChanged={drawingChanged}
+                            disabled={busy || readOnly}
+                            onChange={(value) =>
+                              setDraft(drawingChanged ? { ...value, dimensions: draft.dimensions } : value)
                             }
-                            setReference(file);
-                            setReferenceId("");
-                            setDirty(true);
-                          }}
-                        />
-                        <small>
-                          {reference?.name || t("JPG、PNG 或 WebP，最大 12MB", "JPG, PNG or WebP, up to 12MB")}
-                        </small>
-                      </label>
-                      <footer>
-                        <button type="button" disabled={busy} onClick={() => (dirty ? setDiscard(true) : onClose())}>
-                          {t("取消", "Cancel")}
-                        </button>
-                        <button className="client-edit-primary" disabled={busy || readOnly}>
-                          {busy
-                            ? t("提交中…", "Saving…")
-                            : requiresReview
-                              ? t("提交变更申请", "Request change")
-                              : t("保存家具修改", "Save item")}
-                        </button>
-                      </footer>
+                          />
+                        </div>
+                      </section>
                     </form>
                   ) : (
                     <p>
@@ -1015,6 +1132,44 @@ export default function ClientProjectEditor({ lang, project, target, onCommand, 
             )
           )}
         </div>
+        {editing && draft && !loading && (
+          <footer className="furniture-actions">
+            <p>
+              <Info size={16} aria-hidden="true" />
+              {requiresReview
+                ? t(
+                    "修改将提交审核，通过前保留现行规格。",
+                    "Changes go to review. The current specification remains in effect."
+                  )
+                : drawingChanged
+                  ? t(
+                      "保存后将按新参数重新出图。还原尺寸后可更换照片或手动填写规格。",
+                      "Saving redraws the current model. Reset dimensions to replace the photo or enter a new specification."
+                    )
+                  : t(
+                      "修改尺寸或外观后，保存时会重新生成三视图。",
+                      "Saving changes to dimensions or appearance updates the drawing."
+                    )}
+            </p>
+            <button type="button" disabled={busy} onClick={() => (dirty ? setDiscard(true) : onClose())}>
+              {t("取消", "Cancel")}
+            </button>
+            <button
+              type="submit"
+              form="furniture-item-form"
+              className="client-edit-primary"
+              disabled={busy || readOnly || !dirty || discard}
+            >
+              {busy
+                ? t("提交中…", "Saving…")
+                : requiresReview
+                  ? t("提交变更申请", "Request change")
+                  : drawingChanged
+                    ? t("保存并重新出图", "Save and redraw")
+                    : t("保存修改", "Save changes")}
+            </button>
+          </footer>
+        )}
       </section>
     </div>,
     document.body

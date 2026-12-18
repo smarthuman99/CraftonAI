@@ -7,6 +7,7 @@ import {
   buildEditPlan,
   editError,
   importCandidates,
+  itemFields,
   requiresProjectReview,
   protectedItem
 } from "../../shared/clientProjectEditing.mjs";
@@ -155,7 +156,7 @@ export async function clientProjectCommand({ supabase, user, body }) {
   if (!body.projectId) throw editError("Select a project first.");
   const workspace = await loadClientProjectWorkspace({ supabase, user, projectId: body.projectId });
   if (body.operation === "read") return presentWorkspace(supabase, workspace);
-  const isDrawingWrite = ["edit_drawing", "queue_vector_drawing"].includes(body.operation);
+  const isDrawingWrite = ["edit_drawing", "edit_item_drawing", "queue_vector_drawing"].includes(body.operation);
   const reviewingDrawing =
     body.operation === "review_request" &&
     body.status === "resolved" &&
@@ -169,7 +170,7 @@ export async function clientProjectCommand({ supabase, user, body }) {
     if (!item || (await drawingRoutes(supabase, [job]))(job.id, item, index) !== "parametric")
       throw editError("Dimension editing is paused for this item.", 409);
   }
-  if (body.operation === "read_drawing") {
+  if (body.operation === "read_drawing" || body.operation === "read_item") {
     const job = workspace.jobs.find((j) => j.id === body.jobId && activeProjectJob(j));
     const item = Number.isInteger(body.itemIndex) && job?.result_json?.items?.[body.itemIndex];
     if (!item || (item.id || `DRAFT-ITEM-${body.itemIndex + 1}`) !== body.itemId)
@@ -192,8 +193,9 @@ export async function clientProjectCommand({ supabase, user, body }) {
       const { data, error } = await supabase.storage
         .from("intake-files")
         .createSignedUrl(drawing.svg_storage_path, 900, { download: true });
-      if (error) throw error;
-      svgUrl = data.signedUrl;
+      // A missing optional drawing file must not prevent editing the furniture itself.
+      if (error && body.operation === "read_drawing") throw error;
+      svgUrl = data?.signedUrl || null;
       for(const ext of ["step","dxf"]){
         const field=ext+"_storage_path",file=drawing[field];
         if(!file || file!==drawing.svg_storage_path.replace(/\.svg$/,"."+ext) ||
@@ -203,15 +205,15 @@ export async function clientProjectCommand({ supabase, user, body }) {
         else dxfUrl=signed.data?.signedUrl||null;
       }
       const preview = await supabase.storage.from("intake-files").createSignedUrl(drawing.draft_storage_path, 900);
-      if (preview.error) throw preview.error;
-      previewUrl = preview.data.signedUrl;
+      if (preview.error && body.operation === "read_drawing") throw preview.error;
+      previewUrl = preview.data?.signedUrl || null;
       const raw = drawing.native_svg_storage_path;
       const source = drawing.source_linework_path;
       if (source?.startsWith(prefix) && /^trace-[a-f0-9-]{36}-source\.png$/.test(source.slice(prefix.length)) &&
           drawing.revisions?.some(r=>r.source_linework_path===source)) {
         const signed = await supabase.storage.from("intake-files").createSignedUrl(source,900,{download:true});
-        if (signed.error) throw signed.error;
-        sourcePngUrl = signed.data.signedUrl;
+        if (signed.error && body.operation === "read_drawing") throw signed.error;
+        sourcePngUrl = signed.data?.signedUrl || null;
       }
       if (raw?.startsWith(prefix) && /^[a-zA-Z0-9_-]+-native\.svg$/.test(raw.slice(prefix.length)) && drawing.revisions?.some(r=>r.native_svg_storage_path===raw)) {
         const signed = await supabase.storage.from("intake-files").createSignedUrl(raw, 900, {download:true});
@@ -220,6 +222,14 @@ export async function clientProjectCommand({ supabase, user, body }) {
     }
     return {
       version: workspace.version,
+      ...(body.operation === "read_item" && {
+        fields: itemFields(item),
+        project: { lifecycle_status: workspace.project.lifecycle_status },
+        view_scope: drawing.parametric_model?.view_scope,
+        section_count: drawing.parametric_model?.section_count,
+        piece_count: drawing.parametric_model?.piece_count,
+        source_dimensions: drawing.parametric_model?.source_dimensions
+      }),
       parameters: drawing.parametric_model?.parameters || [],
       limitations: drawing.parametric_model?.limitations || [],
       status: drawing.status || "pending",

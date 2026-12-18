@@ -38,7 +38,7 @@ const AdminWorkflowWorkspace = deferredWorkspace(() => import("./components/Admi
 import DrawingParameters from "./components/DrawingParameters.jsx";
 const ClientOrderDashboard = deferredWorkspace(() => import("./components/ClientOrderDashboard"));
 const ClientChangeReview = deferredWorkspace(() => import("./components/ClientChangeReview.jsx"));
-import { activeProjectJob, buildEditPlan, requiresProjectReview } from "../shared/clientProjectEditing.mjs";
+import { activeProjectJob, buildEditPlan, itemFields, requiresProjectReview } from "../shared/clientProjectEditing.mjs";
 import {
   buildOrderQuestions,
   isClientFacingClarification,
@@ -7426,9 +7426,16 @@ function App() {
         documents: []
       };
       if (body.operation === "read" || body.operation === "prepare_add") return workspace;
-      if (body.operation === "read_drawing") {
-        const drawing = jobs.find((j) => j.id === body.jobId)?.result_json?.items?.[body.itemIndex]?.technical_drawing;
+      if (body.operation === "read_drawing" || body.operation === "read_item") {
+        const item = jobs.find((j) => j.id === body.jobId)?.result_json?.items?.[body.itemIndex];
+        const drawing = item?.technical_drawing;
         return {
+          ...(body.operation === "read_item" && {
+            project,
+            fields: item && itemFields(item),
+            isDemo: true,
+            requiresReview: workspace.requiresReview
+          }),
           version: workspace.version,
           parameters: drawing?.parametric_model?.parameters || [],
           limitations: ["此演示项目未运行出图 worker。 / The demo does not run the drawing worker."],
@@ -7460,7 +7467,7 @@ function App() {
       return { ok: true, outcome: plan.outcome };
     }
     const result = await callWorkflowAi(context.client, { ...body, action: "client_project_edit" });
-    if (!["read", "prepare_add", "read_drawing"].includes(body.operation)) {
+    if (!["read", "read_item", "prepare_add", "read_drawing"].includes(body.operation)) {
       if (prequoteWorkspaceLoadRef.current) await prequoteWorkspaceLoadRef.current;
       await loadPrequoteWorkspace({ background: true });
     }

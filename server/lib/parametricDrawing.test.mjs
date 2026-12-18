@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { drawingDimensions } from "./drawingDimensions.mjs";
 import { requestDrawingJson, resolveDrawingEvidence } from "./parametricInference.mjs";
 import { renderDrawingSvg, editDrawingParameters, modelVersion } from "../../shared/parametricDrawing.mjs";
-import { buildEditPlan } from "../../shared/clientProjectEditing.mjs";
+import { buildEditPlan, drawingSpecification, itemFields } from "../../shared/clientProjectEditing.mjs";
 import {
   generateIntakeDrawing,
   parametricReferenceFile,
@@ -353,6 +353,111 @@ test("protected jobs, owner checks and downstream review cover drawing edits", a
     (e) => e.statusCode === 403
   );
 });
+test("one item read and one guarded commit cover furniture and drawing changes together", async () => {
+  const model = { ...sample, parameters: parameters.map((p) => ({ ...p, source: "ffe" })) };
+  const item = {
+    ...spec,
+    technical_drawing: {
+      status: "ai_concept",
+      current_revision: "R00",
+      draft_storage_path: "u/derived/j/technical-drawings/desk.png",
+      svg_storage_path: "u/derived/j/technical-drawings/desk.svg",
+      parametric_model: model
+    }
+  };
+  const j = job(item);
+  const routing = routingRegistry([j]);
+  await enrollExtractedDrawingJob(routing, j, { intake_type: "FFE_SCHEDULE" }, "auto");
+  const commits = [];
+  const supabase = {
+    from(table) {
+      if (table === "intake_drawing_pilots") return routing.from(table);
+      const query = {
+        select: () => query,
+        eq: () => query,
+        order: () => query,
+        range: () => query,
+        maybeSingle: () => query,
+        then: (resolve) => resolve({ data: { projects: project, intake_jobs: [j] }[table] || [], count: 0 })
+      };
+      return query;
+    },
+    storage: { from: () => ({ createSignedUrl: async (path) => ({ data: { signedUrl: "signed/" + path } }) }) },
+    rpc: async (name, args) => {
+      assert.equal(name, "commit_client_project_edit");
+      commits.push(args);
+      return {};
+    }
+  };
+  const command = (body) => clientProjectCommand({
+    supabase, user: { id: "u" }, body: { projectId: "p", jobId: "j", itemId: "a", itemIndex: 0, ...body }
+  });
+  const data = await command({ operation: "read_item" });
+  assert.deepEqual(data.fields, itemFields(spec));
+  assert.equal(data.previewUrl, "signed/" + item.technical_drawing.draft_storage_path);
+  assert.deepEqual(data.parameters, model.parameters);
+  const changes = { height: 805, post: 115 };
+  const fields = { ...data.fields, quantity: "4", name: "Lobby desk", material: "Oak" };
+  const edit = { operation: "edit_item_drawing", fields, changes, version: data.version };
+  await assert.rejects(command({ ...edit, itemId: "stale" }), /line has changed/);
+  await assert.rejects(command({ ...edit, version: "stale" }), /has changed/);
+  await assert.rejects(command({ ...edit, fields: { ...fields, quantity: "0" } }), /Quantity/);
+  await assert.rejects(command({ ...edit, changes: { post: 9999 } }));
+  await assert.rejects(command({ ...edit, fields: { ...fields, dimensions: "new dimensions" } }), /source dimensions/);
+  await command(edit);
+  assert.equal(commits.length, 1);
+  const [commit] = commits;
+  assert.equal(commit.p_guard_draft, true);
+  assert.equal(commit.p_sync_specs, true);
+  const next = commit.p_patches[0].result_json.items[0];
+  assert.equal(next.quantity, 4);
+  assert.equal(next.item_type_en, "Lobby desk");
+  assert.equal(next.material_en, "Oak");
+  assert.equal(next.dimensions_text, drawingSpecification(data, changes).dimensionsText);
+  assert.equal(next.dimensions.height, 805);
+  assert.equal(next.technical_drawing.status, "queued");
+  assert.equal(next.technical_drawing.regeneration_reason, "parameter_edit");
+  assert.equal(next.technical_drawing.parametric_model.parameters.find((p) => p.key === "post").value, 115);
+  assert.equal(next.technical_drawing.revisions.length, 1);
+  assert.equal(next.client_revisions[0].previous.quantity, 1);
+});
+
+test("a combined change stays pending until the specific revised furniture has been approved", () => {
+  const item = { ...spec, technical_drawing: { status: "ai_concept", current_revision: "R00", parametric_model: sample } };
+  const ws = { project, jobs: [job(item)], requiresReview: true };
+  const cmd = {
+    operation: "edit_item_drawing", jobId: "j", itemIndex: 0, itemId: "a", changes: { edge: 35 },
+    fields: { ...itemFields(item), quantity: "3" }
+  };
+  const opts = { requestId: "request", actorId: "u", at: "2026-01-01T00:00:00Z" };
+  const plan = buildEditPlan(ws, cmd, opts);
+  assert.equal(plan.outcome, "requested");
+  const stored = { ...job(item), ...plan.patches[0] };
+  assert.deepEqual(stored.result_json.items[0], item);
+  assert.equal(stored.result_json.client_change_requests.length, 1);
+  const [request] = stored.result_json.client_change_requests;
+  assert.equal(request.proposed.quantity, 3);
+  assert.equal(request.before_fields.quantity, "1");
+  assert.deepEqual(request.changes, cmd.changes);
+  const pending = { ...ws, jobs: [stored] };
+  assert.throws(() => buildEditPlan(pending, { ...cmd, operation: "edit_item" }, opts), /already open/);
+  const approve = { operation: "review_request", jobId: "j", requestId: "request", status: "resolved", note: "Reviewed" };
+  const resolve = () => buildEditPlan(pending, approve, { ...opts, staff: true });
+  assert.throws(resolve, /Approve the requested specification/);
+  stored.review_status = "approved";
+  stored.reviewed_at = "2026-01-02T00:00:00Z";
+  assert.throws(resolve, /Approve the requested specification/);
+  stored.result_json.items[0] = { ...item, quantity: 3 };
+  const resolved = resolve().patches[0].result_json;
+  assert.equal(resolved.items[0].quantity, 3);
+  assert.equal(resolved.items[0].technical_drawing.parametric_model.parameters.find((p) => p.key === "edge").value, 35);
+  assert.equal(resolved.client_change_requests[0].status, "resolved");
+  stored.result_json.items[0] = request.proposed;
+  const installed = resolve().patches[0];
+  assert.equal(installed.review_status, undefined);
+  assert.equal(installed.result_json.client_change_requests[0].status, "resolved");
+});
+
 test("geometry edits fail on impossible values and generated text cannot insert markup", () => {
   assert.throws(() => editDrawingParameters(sample, { width: 0 }, "a", "now"));
   assert.throws(() => editDrawingParameters(sample, { does_not_exist: 1 }, "a", "now"));

@@ -1366,6 +1366,21 @@ function ClientProjectDetail({
                 (file) => file.payload?.review_status === "approved"
               );
               const drawingIsFormal = Boolean(approvedSupplierDrawing) || isManufacturingDrawing(drawing);
+              const editItem = (file) =>
+                setEditTarget({
+                  mode: "item",
+                  jobId: job.id,
+                  itemIndex,
+                  itemId: item.id || `DRAFT-ITEM-${itemIndex + 1}`,
+                  sku: itemSku,
+                  itemName,
+                  imageUrl: item.imageUrl || job.previewUrl,
+                  drawingUrl: approvedSupplierDrawing?.file_url || drawingUrl,
+                  drawingDocument: approvedSupplierDrawing?.file_url && !isDrawingPreviewImage(approvedSupplierDrawing),
+                  revision: approvedSupplierDrawing?.payload?.revision || drawing.currentRevision,
+                  formal: drawingIsFormal,
+                  file
+                });
               return (
                 <div className={`cho-project-table-row${itemActions ? " has-action" : ""}`} role="row" key={itemKey}>
                   <div className="cho-project-item" role="cell" data-label={copy(lang, "产品", "Item")}>
@@ -1378,17 +1393,12 @@ function ClientProjectDetail({
                       disabled={!onProjectCommand && drawingIsFormal}
                       onChoose={() =>
                         onProjectCommand
-                          ? setEditTarget({
-                              mode: "item",
-                              jobId: job.id,
-                              itemIndex,
-                              imageUrl: item.imageUrl || job.previewUrl
-                            })
+                          ? editItem()
                           : chooseReferenceImage({ itemKey, job, item, itemIndex, sku: itemSku })
                       }
                       onCandidate={(file) =>
                         onProjectCommand
-                          ? setEditTarget({ mode: "item", jobId: job.id, itemIndex, file })
+                          ? editItem(file)
                           : prepareReferenceCandidate({ itemKey, job, item, itemIndex, sku: itemSku }, file)
                       }
                     />
@@ -1501,28 +1511,8 @@ function ClientProjectDetail({
                   </span>
                   <span className="cho-project-row-action" role="cell" data-label={copy(lang, "操作", "Action")}>
                     {onProjectCommand && (
-                      <button
-                        type="button"
-                        className="client-project-tool"
-                        onClick={() =>
-                          setEditTarget({
-                            mode: "item",
-                            jobId: job.id,
-                            itemIndex,
-                            imageUrl: item.imageUrl || job.previewUrl
-                          })
-                        }
-                      >
+                      <button type="button" className="client-project-tool" onClick={() => editItem()}>
                         {copy(lang, "编辑家具", "Edit item")}
-                      </button>
-                    )}
-                    {onProjectCommand && !drawingIsFormal && drawing.editableDimensions && (
-                      <button
-                        type="button"
-                        className="client-project-tool"
-                        onClick={() => setEditTarget({ mode: "dimensions", jobId: job.id, itemIndex })}
-                      >
-                        {copy(lang, "图纸尺寸", "Drawing dimensions")}
                       </button>
                     )}
                     {itemActions ? (

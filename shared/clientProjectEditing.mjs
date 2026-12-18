@@ -264,6 +264,40 @@ export function importCandidates(jobs, incoming) {
   });
 }
 
+// Use the same dimensions on the form, in the schedule and on the redrawn sheet.
+export function drawingSpecification(model, changes) {
+  if (!axes.some((k) => Object.hasOwn(changes, k))) return null;
+  const parameters = model.parameters.map((p) =>
+    Object.hasOwn(changes, p.key) ? { ...p, value: changes[p.key], source: "edited" } : p
+  );
+  const dim = Object.fromEntries(parameters.map((p) => [p.key, p.value]));
+  const supplied = parameters.filter((p) => axes.includes(p.key) && ["ffe", "edited"].includes(p.source));
+  const extra = model.source_dimensions || {};
+  const supplementary = Object.entries({ seatHeight: "SH", seatDepth: "SD", armHeight: "AH" }).filter(([k]) =>
+    Number.isFinite(extra[k])
+  );
+  const dimensions = Object.fromEntries([
+    ...supplied.map((p) => [p.key, p.value]),
+    ...supplementary.map(([k]) => [k, extra[k]]),
+    ["unit", "mm"]
+  ]);
+  let dimensionsText = [
+    ...supplied.map((p) => ({ width: "W", depth: "D", height: "H" })[p.key] + " " + p.value + " mm"),
+    ...supplementary.map(([k, label]) => label + " " + extra[k] + " mm")
+  ].join(" × ");
+  let scopeNote;
+  if (model.view_scope === "single_section" && Number.isInteger(model.section_count)) {
+    const count = model.section_count;
+    dimensions.width = Math.round(dim.width * count * 1000) / 1000;
+    dimensionsText = `${dimensions.width} x ${dim.depth} x ${dim.height} ${count} sections ${dim.width} x ${dim.depth} x ${dim.height}`;
+    scopeNote = `单段 W ${dim.width} × D ${dim.depth} × H ${dim.height} mm · ${count} 段 · 整组宽 ${dimensions.width} mm`;
+  }
+  if (model.view_scope === "per_piece" && model.piece_count) {
+    dimensionsText = `${model.piece_count} pieces of ${dim.width} x ${dim.depth} x ${dim.height}`;
+  }
+  return { dimensions, dimensionsText, scopeNote };
+}
+
 export function buildEditPlan(
   workspace,
   command,
@@ -290,7 +324,9 @@ export function buildEditPlan(
     if (
       requests.some(
         (r) =>
-          ["pending", "in_review"].includes(r.status) && r.kind === request.kind && r.item_index === request.item_index
+          ["pending", "in_review"].includes(r.status) &&
+          (r.kind === request.kind || r.includes_item || request.includes_item) &&
+          r.item_index === request.item_index
       )
     ) {
       throw editError(
@@ -352,7 +388,9 @@ export function buildEditPlan(
     };
     guardDraft = !requiresReview;
     outcome = requiresReview ? "requested" : "added";
-  } else if (command.operation === "edit_drawing" || command.operation === "queue_vector_drawing") {
+  } else if (["edit_drawing", "edit_item_drawing", "queue_vector_drawing"].includes(command.operation)) {
+    const combined = command.operation === "edit_item_drawing";
+    const editing = command.operation !== "queue_vector_drawing";
     const job = getJob(command.jobId),
       index = command.itemIndex;
     if (!activeProjectJob(job) || !["needs_review", "completed"].includes(job.status))
@@ -370,7 +408,7 @@ export function buildEditPlan(
       throw editError("This line has a source or production review lock.", 409);
     if (old.status === "generating") throw editError("Drawing generation is in progress.", 409);
     const model = old.parametric_model;
-    if (command.operation === "edit_drawing" && !model) throw editError("Generate the editable drawing first.", 409);
+    if (editing && !model) throw editError("Generate the editable drawing first.", 409);
     if (
       command.operation === "queue_vector_drawing" &&
       ((model && old.status !== "generation_failed") || old.status === "queued")
@@ -388,56 +426,37 @@ export function buildEditPlan(
       )
     )
       throw editError("Attach a reference photo first.");
-    const updated =
-      command.operation === "edit_drawing" ? editDrawingParameters(model, command.changes, actorId, at) : model;
+    const updated = editing ? editDrawingParameters(model, command.changes, actorId, at) : model;
+    const identity = preserveItemIdentity(project, job, item, index);
+    if (combined && (image || command.fields?.dimensions !== itemFields(item).dimensions))
+      throw editError("Save the new source dimensions or photo before editing the new drawing.");
     const next = queueConceptRevision(
-      preserveItemIdentity(project, job, item, index),
+      combined ? applyItemFields(identity, command.fields, { at, actorId }) : identity,
       updated ? "parameter_edit" : "vector_requested",
       at
     );
     if (updated) next.technical_drawing.parametric_model = updated;
     next.technical_drawing.parameter_edit_id = requestId;
-    if (command.operation === "edit_drawing" && axes.some((k) => Object.hasOwn(command.changes, k))) {
-      const dim = Object.fromEntries(updated.parameters.map((p) => [p.key, p.value]));
-      const supplied = updated.parameters.filter((p) => axes.includes(p.key) && ["ffe", "edited"].includes(p.source));
-      const extra = updated.source_dimensions || {};
-      const supplementary = Object.entries({ seatHeight: "SH", seatDepth: "SD", armHeight: "AH" }).filter(([k]) =>
-        Number.isFinite(extra[k])
-      );
-      let text = [
-        ...supplied.map((p) => ({ width: "W", depth: "D", height: "H" })[p.key] + " " + dim[p.key] + " mm"),
-        ...supplementary.map(([k, label]) => label + " " + extra[k] + " mm")
-      ].join(" × ");
-      if (updated.view_scope === "single_section" && Number.isInteger(updated.section_count)) {
-        const count = updated.section_count;
-        const totalWidth = Math.round(dim.width * count * 1000) / 1000;
-        text = totalWidth + " x " + dim.depth + " x " + dim.height + " " + count + " sections " +
-          dim.width + " x " + dim.depth + " x " + dim.height;
-        updated.scope_note = "单段 W " + dim.width + " × D " + dim.depth + " × H " + dim.height +
-          " mm · " + count + " 段 · 整组宽 " + totalWidth + " mm";
-        updated.limitations = updated.limitations.filter(s=>s!==model.scope_note).concat(updated.scope_note);
-      }
-      if (updated.view_scope === "per_piece" && updated.piece_count) {
-        text = updated.piece_count + " pieces of " + dim.width + " x " + dim.depth + " x " + dim.height;
+    const spec = editing && drawingSpecification(updated, command.changes);
+    if (spec) {
+      if (spec.scopeNote) {
+        updated.scope_note = spec.scopeNote;
+        updated.limitations = (updated.limitations || []).filter((s) => s !== model.scope_note).concat(spec.scopeNote);
       }
       next.dimension_revision = {
         ...item.dimension_revision,
         previous_text: item.dimensions_text,
-        confirmed_text: text,
+        confirmed_text: spec.dimensionsText,
         changed_by: actorId,
         changed_at: at
       };
-      next.dimensions = Object.fromEntries([
-        ...supplied.map((p) => [p.key, p.value]),
-        ...supplementary.map(([k]) => [k, extra[k]]),
-        ["unit", "mm"]
-      ]);
-      if (updated.view_scope === "single_section") next.dimensions.width = Math.round(dim.width * updated.section_count * 1000) / 1000;
-      next.dimensions_text = text;
+      next.dimensions = spec.dimensions;
+      next.dimensions_text = spec.dimensionsText;
     }
     if (requiresReview) {
       addRequest(job, {
         kind: "drawing_parameters",
+        ...(combined && { includes_item: true }),
         item_index: index,
         item_id: next.id,
         base_revision: old.current_revision || null,
@@ -455,6 +474,7 @@ export function buildEditPlan(
       items[index] = next;
       patchJob(job, { result_json: { ...job.result_json, items }, review_status: "pending" });
       guardDraft = true;
+      syncSpecs = combined;
     }
   } else if (command.operation === "edit_item") {
     const job = getJob(command.jobId),
@@ -464,6 +484,7 @@ export function buildEditPlan(
     const original = job.result_json?.items?.[index];
     if (!Number.isInteger(index) || !original) throw editError("The furniture item could not be found.", 404);
     const item = preserveItemIdentity(project, job, original, index);
+    if (command.itemId && command.itemId !== item.id) throw editError("The furniture line has changed.", 409);
     const next = applyItemFields(item, command.fields, { at, actorId, image });
     if (requiresReview || protectedItem(original)) {
       addRequest(job, { kind: "item", item_index: index, before: item, proposed: next });
@@ -597,42 +618,9 @@ export function buildEditPlan(
     const addition = request.kind === "addition";
     if (addition && (job.result_json?.source_mode !== "client_furniture" || job.client_import_state !== "preview"))
       throw editError("This furniture request has already been reviewed.", 409);
-    let revisedDrawingItems;
-    if (command.status === "resolved" && request.kind === "drawing_parameters") {
-      const index = request.item_index,
-        current = job.result_json.items?.[index],
-        old = current?.technical_drawing || {};
-      if (
-        !current ||
-        !activeProjectJob(job) ||
-        current.spreadsheet_review_status === "held" ||
-        protectedItem(current) ||
-        old.formal_storage_path ||
-        old.drawing_kind === "supplier_shop_drawing" ||
-        old.status === "generating" ||
-        (current.id || `DRAFT-ITEM-${index + 1}`) !== request.item_id ||
-        (old.current_revision || null) !== request.base_revision ||
-        (old.parameter_edit_id || null) !== request.base_edit_id ||
-        (old.status || null) !== request.base_status ||
-        (old.generated_at || null) !== request.base_generated_at ||
-        drawingPhotoIdentity(current) !== request.base_photo ||
-        JSON.stringify(itemFields(current)) !== JSON.stringify(request.before_fields)
-      )
-        throw editError("The item changed; submit a new dimension request.", 409);
-      revisedDrawingItems = [...job.result_json.items];
-      const proposal = request.proposed;
-      revisedDrawingItems[index] = {
-        ...current,
-        technical_drawing: proposal.technical_drawing,
-        ...(axes.some((k) => Object.hasOwn(request.changes, k)) && {
-          dimensions: proposal.dimensions,
-          dimensions_text: proposal.dimensions_text,
-          dimension_revision: proposal.dimension_revision
-        })
-      };
-      delete revisedDrawingItems[index].drawing_thumbnail_ref;
-    }
-    if (command.status === "resolved" && !addition && !revisedDrawingItems) {
+    const drawingRequest = request.kind === "drawing_parameters";
+    // A combined request still needs the ordinary specification approval before the drawing can be applied.
+    if (command.status === "resolved" && !addition && (!drawingRequest || request.includes_item)) {
       const approvedItems = jobs
         .filter(
           (entry) =>
@@ -656,7 +644,7 @@ export function buildEditPlan(
         return Boolean(match);
       };
       if (
-        !(request.kind === "item"
+        !(request.kind === "item" || request.includes_item
           ? implemented(request.proposed, `${job.id}:${request.item_index}`)
           : request.updates.every((entry) => implemented(entry.after, `${entry.job_id}:${entry.index}`)) &&
             request.additions.every((item) => implemented(item)))
@@ -666,6 +654,44 @@ export function buildEditPlan(
           409
         );
       }
+    }
+    let revisedDrawingItems;
+    // The specification workflow may already have installed the exact proposed revision.
+    const installed = request.includes_item &&
+      job.result_json.items?.[request.item_index]?.technical_drawing?.parameter_edit_id === request.id;
+    if (command.status === "resolved" && drawingRequest && !installed) {
+      const index = request.item_index,
+        current = job.result_json.items?.[index],
+        old = current?.technical_drawing || {};
+      if (
+        !current ||
+        !activeProjectJob(job) ||
+        current.spreadsheet_review_status === "held" ||
+        protectedItem(current) ||
+        old.formal_storage_path ||
+        old.drawing_kind === "supplier_shop_drawing" ||
+        old.status === "generating" ||
+        (current.id || `DRAFT-ITEM-${index + 1}`) !== request.item_id ||
+        (old.current_revision || null) !== request.base_revision ||
+        (old.parameter_edit_id || null) !== request.base_edit_id ||
+        (old.status || null) !== request.base_status ||
+        (old.generated_at || null) !== request.base_generated_at ||
+        drawingPhotoIdentity(current) !== request.base_photo ||
+        (!request.includes_item && JSON.stringify(itemFields(current)) !== JSON.stringify(request.before_fields))
+      )
+        throw editError("The item changed; submit a new dimension request.", 409);
+      revisedDrawingItems = [...job.result_json.items];
+      const proposal = request.proposed;
+      revisedDrawingItems[index] = {
+        ...current,
+        technical_drawing: proposal.technical_drawing,
+        ...(axes.some((k) => Object.hasOwn(request.changes, k)) && {
+          dimensions: proposal.dimensions,
+          dimensions_text: proposal.dimensions_text,
+          dimension_revision: proposal.dimension_revision
+        })
+      };
+      delete revisedDrawingItems[index].drawing_thumbnail_ref;
     }
     const resolvedImport = command.status === "resolved" && request.kind === "import";
     const acceptedAddition = addition && command.status === "resolved";
