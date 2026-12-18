@@ -9,6 +9,14 @@ This is an opt-in engine for existing parametric intake jobs. Keep the existing 
 * Run npm run test:drawing and npm run test:project-editing. Include DRAWING_CAD_EXPORT=1 for the kernel round trip. Verify a new test job using the current site's Gemini, storage and upload settings before applying to production.
 * For new work, revert INTAKE_CURVE_ENGINE to the previous value (png_trace, native or legacy) and restart the drawing worker. Keep the compatible reader in place for edits to existing adaptive models. This switch does not delete journals, unlock supplier drawings or requeue existing items. Back up the job and revision paths before any separate migration.
 
+## Independent SVG parts
+
+Set INTAKE_CURVE_ENGINE=components and configure DRAWING_PYTHON with OpenCV and NumPy on the drawing host. Run npm run test:drawing with that interpreter before switching. Revert to adaptive and restart the worker to roll back new work. Keep the shared model reader deployed for existing edits. Confirmed cabinet counts and countertop constraints retain the analytic route.
+
+The first product reference and dimensions go to Gemini. Local paths and photo landmarks are checked separately. OpenCV tests contour agreement on held-out samples. Only supported geometric fits change the estimates. A match cannot establish scale or prove hidden geometry. Every projection uses the same editable part bounds. Repeated members can share a dimension. Estimates, edited values and source dimensions have distinct labels. Unscaled drawings have no millimetre controls. This route produces SVG and PNG only.
+
+For a reviewed project replay, redraw_components accepts the job, project and SHA-256 of its private recognition manifest. Pin the order, prompt, original image, input keys and reviewed dimension values to the current journal. Batch publication checks private object readback and uses one conditional journal update. A concurrent change aborts the update. Earlier revisions remain in place.
+
 ## Data flow
 
 The vision call receives the primary photo and source dimensions, including any project-confirmed design intent. The response is untrusted data. A closed list of supported families routes simple tables and arch frames to procedural geometry, cabinets to analytic solids with optional traced details, and soft seating to silhouette segments. Unknown high-confidence categories are marked for review. Unreliable categories and irreconcilable scopes stop automatic generation.

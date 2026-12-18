@@ -5,7 +5,7 @@ on:
       operation:
         description: Test and activate the deployed engine, redraw a verified batch, or restore the PNG route
         type: choice
-        options: [activate, redraw, restore_png]
+        options: [activate, redraw, components, redraw_components, restore_png]
         required: true
       job:
         description: Intake job UUID for redraw
@@ -40,18 +40,18 @@ jobs:
           BASELINE: ${{ inputs.baseline }}
         run: |
           set -euo pipefail
-          if [[ "$OP" == redraw ]]; then
+          if [[ "$OP" == redraw || "$OP" == redraw_components ]]; then
             uuid='^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'
             [[ "$JOB" =~ $uuid && "$PROJECT" =~ $uuid && "$BASELINE" =~ ^[a-f0-9]{64}$ ]]
           else
-            [[ "$OP" == activate || "$OP" == restore_png ]]
+            [[ "$OP" == activate || "$OP" == components || "$OP" == restore_png ]]
             JOB=unused PROJECT=unused BASELINE=unused
           fi
           mkdir -p ~/.ssh
           ssh-keyscan -t ed25519 -H "$HOST" > ~/.ssh/known_hosts 2>/dev/null
           test "$(ssh-keygen -lf ~/.ssh/known_hosts | awk '{print $2}')" = 'SHA256:YvHFh8T0nbfnvBiHVsSpRRkkWEx2J3JtrlMLmXTrqLs'
           target="$USERNAME@$HOST"
-          if [[ "$OP" == activate ]]; then
+          if [[ "$OP" == activate || "$OP" == components ]]; then
             python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/tools" uv==0.8.22
             ssh "$target" 'install -d -m 700 /opt/crafton-geometry'
             scp "$RUNNER_TEMP/tools/bin/uv" "$target:/opt/crafton-geometry/uv"
@@ -67,6 +67,11 @@ jobs:
               curl --fail --silent --output /dev/null http://127.0.0.1:8787/health
           }
           health
+          if [[ "$1" == redraw_components ]]; then
+            node --env-file=server/.env server/scripts/redrawComponents.mjs "$2" "$3" "$4"
+            health
+            exit 0
+          fi
           if [[ "$1" == redraw ]]; then
             node --env-file=server/.env server/scripts/redrawAdaptiveProject.mjs "$2" "$3" "$4"
             health
@@ -75,7 +80,7 @@ jobs:
           base=/opt/crafton-geometry
           install -d -m 700 "$base"
           target=png_trace
-          if [[ "$1" == activate ]]; then
+          if [[ "$1" == activate || "$1" == components ]]; then
             test -s server/lib/adaptiveDrawing.mjs
             export UV_NO_PROGRESS=1 UV_PYTHON_INSTALL_DIR="$base/python"
             venv="$base/venv-$(sha256sum server/geometry/requirements.txt | cut -c1-12)"
@@ -85,6 +90,10 @@ jobs:
             "$DRAWING_PYTHON" -I -c 'import cv2,numpy,OCP;print("ADAPTIVE OpenCV",cv2.__version__)'
             node --test server/lib/adaptiveDrawing.test.mjs
             target=adaptive
+            if [[ "$1" == components ]]; then
+              node --test server/lib/componentDrawing.test.mjs
+              target=components
+            fi
           fi
           backup=$(mktemp "$base/before-$target.XXXXXXXX")
           next=$(mktemp server/.drawing-next.XXXXXXXX)
@@ -92,7 +101,7 @@ jobs:
           cp -p server/.env "$next"
           sed -i -E '/^(DRAWING_PYTHON|DRAWING_CAD_EXPORT|INTAKE_CURVE_ENGINE)=/d' "$next"
           printf '\nINTAKE_CURVE_ENGINE=%s\n' "$target" >> "$next"
-          if [[ "$target" == adaptive ]]; then
+          if [[ "$target" == adaptive || "$target" == components ]]; then
             printf 'DRAWING_PYTHON=%s\nDRAWING_CAD_EXPORT=1\n' "$DRAWING_PYTHON" >> "$next"
           fi
           mv -f -- "$next" server/.env

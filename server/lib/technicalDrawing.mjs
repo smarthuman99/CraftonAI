@@ -7,6 +7,9 @@ import { nativeCurveVersion, usesCurveLayout, refreshNativeAudit } from "../../s
 import { pngTraceVersion } from "../../shared/pngTraceLayout.mjs";
 import { inferPngTrace } from "./pngTraceDrawing.mjs";
 import { inferAdaptiveDrawing, checkDesign } from "./adaptiveDrawing.mjs";
+import { inferComponents } from "./componentInference.mjs";
+import { componentVersion } from "../../shared/componentViews.mjs";
+import { renderComponents, verifyComponents } from "./componentDrawing.mjs";
 import { exportDrawingCad } from "./drawingCad.mjs";
 import { auditDiscGrid, applyDrawingIntent } from "./nativeDiscGrid.mjs";
 import { renderDrawingSvg, validateDrawingModel } from "../../shared/parametricDrawing.mjs";
@@ -328,7 +331,7 @@ export function buildGenerationPrompt({ item, projectName }) {
   ].join("\n");
 }
 
-function dimensionsBlock(item, checkedHeight) {
+function dimensionsBlock(item, checkedHeight, component) {
   const dimensions = drawingDimensions(item);
   // Only an explicitly confirmed height checked against the rendered model can fill an FF&E gap.
   if (dimensions.missing?.includes("height") && !dimensions.issues?.length &&
@@ -337,7 +340,19 @@ function dimensionsBlock(item, checkedHeight) {
     dimensions.values = { ...dimensions.values, height: checkedHeight };
     dimensions.missing = dimensions.missing.filter(key => key !== "height");
   }
-  const lines = Object.keys(dimensions.values).length ? dimensionSummary(dimensions) : [dimensionsText(item)];
+  const known=component?.source_dimensions;
+  let lines = Object.keys(dimensions.values).length ? dimensionSummary(dimensions) : [dimensionsText(item)];
+  if(component){
+    if(component.relative) lines=["SIZE TO CONFIRM","PROPORTIONS ONLY"];
+    else if(known?.width && known?.depth && known?.height){
+      const approx=/approx/i.test(component.source_text);
+      lines=[(approx?"≈ ":"")+"W "+known.width+" x D "+known.depth+" x H "+known.height+" mm"];
+      if(known.seatHeight)lines.push("SOURCE SH "+known.seatHeight+" mm");
+      if(approx)lines.push(/each shade/i.test(component.source_text)?"PER SHADE":"BODY ONLY");
+    }else if(known?.width && known?.height)lines=["W "+known.width+" x H "+known.height+" mm","DEPTH TO CONFIRM"];
+    else if(/low.*medium.*high/i.test(component.source_text))lines=["SET · SEE INDIVIDUAL SIZES","LAYOUT INCLUDES GAPS"];
+    else if(/mattress/i.test(component.source_text))lines=["MATTRESS "+(component.source_text.match(/\d+\s*x\s*\d+/i)?.[0]||"")+" mm","BED SIZE TO CONFIRM"];
+  }
   return lines
     .map(
       (text, i) =>
@@ -543,7 +558,7 @@ export function buildTechnicalDrawingSvg({
   <line x1="1450" y1="1030" x2="1450" y2="1260" stroke="#d8d2c8"/>
   <text x="80" y="1068" class="label">PROJECT / 项目</text><text x="80" y="1108" class="value">${svgText(compactText(projectName,27))}</text>
   <text x="540" y="1068" class="label">ITEM / 家具</text><text x="540" y="1108" class="value">${svgText(name)}</text>
-  <text x="1000" y="1068" class="label">DIMENSIONS / 尺寸</text>${dimensionsBlock(item, vector && generatedImage.checkedHeight)}
+  <text x="1000" y="1068" class="label">DIMENSIONS / 尺寸</text>${dimensionsBlock(item, vector && generatedImage.checkedHeight, vector && generatedImage.component)}
   <text x="1470" y="1068" class="label">QUANTITY / 数量</text><text x="1470" y="1108" class="value">${svgText(quantity)}</text>
   <text x="80" y="1188" class="label">PROJECT CODE</text><text x="80" y="1228" class="value">${svgText(projectCode || "PENDING")}</text>
   <text x="540" y="1188" class="label">MATERIAL / FINISH</text><text x="540" y="1228" class="value">${svgText(displayMaterial)}</text>
@@ -750,11 +765,16 @@ export async function generateIntakeDrawing(options) {
   const refs = await loadReferenceImages({ supabase, item, file: item.image_url || item.imageUrl ? null : parametricReferenceFile(job) });
   if (!refs.length) throw new Error("An item reference photo is required.");
   const cached = ["parameter_edit","photo_recheck","layout_refresh"].includes(previous.regeneration_reason) && previous.parametric_model;
-  const engine = process.env.INTAKE_CURVE_ENGINE || "native";
+  const requested = process.env.INTAKE_CURVE_ENGINE || "native";
+  // Preserve prior approved count and height constraints that require the analytic cabinet solver.
+  const intent = item.drawing_design_intent || {};
+  const engine = requested==="components" && (intent.front_disc_columns || intent.door_count || intent.shelf_count || intent.countertop_height_mm)
+    ? "adaptive":requested;
   const inputKey = drawingGeometryInputKey(item,file);
   const ownerPrefix = userId + "/derived/" + job.id + "/technical-drawings/";
   let rawPng, rawPath, model;
   if (cached) model = usesCurveLayout(cached) ? structuredClone(cached) : validateDrawingModel(cached);
+  else if(engine==="components") model=await inferComponents(item,refs[0],options.componentAsk);
   else if (engine === "png_trace" || engine === "adaptive") {
     const linework = async () => {
     let generated;
@@ -813,17 +833,19 @@ export async function generateIntakeDrawing(options) {
     }))
   );
   const design = model.adaptive ? checkDesign(model,item) : null;
+  const component=model.version===componentVersion;
   const svg = buildTechnicalDrawingSvg({
     item,
     job: drawingJob,
     references: safeRefs,
     itemIndex,
     generatedImage: {
-      vectorSvg: native ? renderNative(model) : renderDrawingSvg(model, itemName(item)),
+      vectorSvg: component ? renderComponents(model,itemName(item)) : native ? renderNative(model) : renderDrawingSvg(model, itemName(item)),
+      component:component?model:null,
       checkedHeight: design && model.parameters.find(p => p.key === "height")?.value
     }
   });
-  const verification = native ? verifyNative(svg, model) : verifyProjectedDrawing(svg, model);
+  const verification = component ? verifyComponents(svg,model) : native ? verifyNative(svg, model) : verifyProjectedDrawing(svg, model);
   if(design)verification.design=design;
   const cad = design && model.parts && process.env.DRAWING_CAD_EXPORT==="1" ? await exportDrawingCad(model):null;
   const cadPaths=cad?{step_storage_path:prefix+".step",dxf_storage_path:prefix+".dxf"}:{};
@@ -866,6 +888,7 @@ export async function generateIntakeDrawing(options) {
     parametric_verification: verification,
     ...cadPaths,
     ...((native || design) && { photo_proportion_audit: model.photo_audit }),
+    ...(component && {drawing_route:"components",drawing_family:model.category,photo_proportion_audit:model.photo_audit}),
     ...(design && { drawing_route: model.routing.mode, drawing_family: model.routing.family, sheet_layout_version: 2 }),
     ...(traced ? {source_linework_path:rawPath} : originalPath && {native_svg_storage_path:originalPath}),
     parameter_edit_id: previous.parameter_edit_id,
@@ -891,7 +914,7 @@ export async function generateIntakeDrawing(options) {
         storage_bucket: DRAWING_BUCKET,
         storage_path: pngPath,
         svg_storage_path: svgPath,
-        ...((native||design) && {drawing_method:model.adaptive?"adaptive-v1/"+model.routing.mode:model.version}),
+        ...((native||design||component) && {drawing_method:model.adaptive?"adaptive-v1/"+model.routing.mode:model.version}),
         ...cadPaths,
         ...(traced ? {source_linework_path:rawPath} : originalPath && {native_svg_storage_path:originalPath}),
         created_at: stamp

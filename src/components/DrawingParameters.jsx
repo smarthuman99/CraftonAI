@@ -222,24 +222,36 @@ export default function DrawingParameters({
                 </a>
               )}
               {pending && <p>{t("图纸正在排队或生成中。", "Drawing queued or generating.")}</p>}
-              {!data.readOnly && !pending && (
-                <button
-                  type="submit"
-                  className="client-edit-primary"
-                  disabled={
-                    busy ||
-                    (!!data.parameters.length && !Object.keys(changes).length && data.status !== "generation_failed")
-                  }
-                >
-                  {data.requiresReview
-                    ? t("提交变更申请", "Request change")
-                    : data.status === "generation_failed" && !Object.keys(changes).length
-                      ? t("重试出图", "Retry drawing")
-                      : data.parameters.length
-                        ? t("保存并重新出图", "Save and redraw")
-                        : t("生成可编辑三视图", "Generate editable views")}
-                </button>
+              {data.drawingRoute === "components" && !data.parameters.length && !pending && (
+                <p>
+                  {t(
+                    "本图仅示比例，请先在家具规格中补充外形尺寸。",
+                    "Proportions only. Add the overall dimensions in the item details first."
+                  )}
+                </p>
               )}
+              {!data.readOnly &&
+                !pending &&
+                (data.drawingRoute !== "components" ||
+                  !!data.parameters.length ||
+                  data.status === "generation_failed") && (
+                  <button
+                    type="submit"
+                    className="client-edit-primary"
+                    disabled={
+                      busy ||
+                      (!!data.parameters.length && !Object.keys(changes).length && data.status !== "generation_failed")
+                    }
+                  >
+                    {data.requiresReview
+                      ? t("提交变更申请", "Request change")
+                      : data.status === "generation_failed" && !Object.keys(changes).length
+                        ? t("重试出图", "Retry drawing")
+                        : data.parameters.length
+                          ? t("保存并重新出图", "Save and redraw")
+                          : t("生成可编辑三视图", "Generate editable views")}
+                  </button>
+                )}
             </form>
           )}
           <button type="button" className="client-project-tool" disabled={busy} onClick={reload}>

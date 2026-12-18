@@ -1,4 +1,5 @@
 import { drawingAnnotations, projectedBox, renderAnnotations } from "./drawingAnnotations.mjs";
+import { componentVersion, validateComponents } from "./componentViews.mjs";
 import { usesCurveLayout, refreshNativeAudit } from "./nativeCurveDimensions.mjs";
 
 const views = ["front", "side", "plan"];
@@ -289,6 +290,7 @@ export function editDrawingParameters(model, changes, by, at) {
     values[p.key] = parameters[i].value;
   }
   const next = { ...model, parameters };
+  if(next.version===componentVersion) return validateComponents(next);
   if (usesCurveLayout(next)) {
     refreshNativeAudit(next);
     if (next.trace_baseline) {
@@ -317,6 +319,7 @@ export function editDrawingParameters(model, changes, by, at) {
   return next;
 }
 export const validateDrawingModel = (model) => {
+  if(model?.version===componentVersion) return validateComponents(model);
   evaluate(model);
   return model;
 };
